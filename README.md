@@ -17,15 +17,16 @@ A visually simple Python GUI for layering images.
 
 ## Run
 
-```
+```powershell
 run.bat
 ```
 
 or directly:
 
-```
+```python
 python layerist.pyw
-# or
+```
+```python
 python -m layerist
 ```
 
@@ -33,7 +34,7 @@ python -m layerist
 
 To produce a standalone `.exe` (no Python install needed):
 
-```
+```python
 pip install pyinstaller
 pyinstaller --noconsole --onefile --name Layerist layerist.pyw
 ```
