@@ -20,9 +20,13 @@ class AnimationDialog(tk.Toplevel):
         super().__init__(parent)
         self.app = app
         self.title("Add Animation")
-        self.geometry("760x560")
+        # clamp to the screen so buttons can't open off-screen
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry("%dx%d" % (min(820, max(400, sw - 60)),
+                                 min(620, max(400, sh - 120))))
         self.transient(parent)
-        from .dialogs import palette_of, enable_dark_titlebar
+        from .dialogs import (palette_of, enable_dark_titlebar,
+                              ScrollableFrame)
         pal = palette_of(parent)
         self.configure(bg=pal["bg"])
         enable_dark_titlebar(self, dark=pal.get("dark", True))
@@ -30,11 +34,15 @@ class AnimationDialog(tk.Toplevel):
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=6, pady=6)
 
-        self.frames_tab = FramesTab(self.nb, self)
-        self.nb.add(self.frames_tab, text=" Frames ")
+        frames_holder = ScrollableFrame(self.nb, padding=4)
+        self.nb.add(frames_holder, text=" Frames ")
+        self.frames_tab = FramesTab(frames_holder.inner, self)
+        self.frames_tab.pack(fill="both", expand=True)
 
-        self.sheet_tab = SpriteSheetTab(self.nb, self)
-        self.nb.add(self.sheet_tab, text=" Sprite Sheet ")
+        sheet_holder = ScrollableFrame(self.nb, padding=4)
+        self.nb.add(sheet_holder, text=" Sprite Sheet ")
+        self.sheet_tab = SpriteSheetTab(sheet_holder.inner, self)
+        self.sheet_tab.pack(fill="both", expand=True)
 
         btns = ttk.Frame(self)
         btns.pack(fill="x", padx=6, pady=(0, 6))
@@ -641,9 +649,12 @@ class SpriteSheetDialog(tk.Toplevel):
         super().__init__(parent)
         self.app = app
         self.title("Sprite Sheet")
-        self.geometry("880x640")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry("%dx%d" % (min(980, max(400, sw - 60)),
+                                 min(700, max(400, sh - 120))))
         self.transient(parent)
-        from .dialogs import palette_of, enable_dark_titlebar
+        from .dialogs import (palette_of, enable_dark_titlebar,
+                              ScrollableFrame)
         pal = palette_of(parent)
         self.configure(bg=pal["bg"])
         enable_dark_titlebar(self, dark=pal.get("dark", True))
@@ -655,8 +666,10 @@ class SpriteSheetDialog(tk.Toplevel):
             fps_var=tk.StringVar(value=str(ad.get("fps", 10))),
             ms_var=tk.StringVar(value=""))
 
-        self.tab = SpriteSheetTab(self, self)
-        self.tab.pack(fill="both", expand=True, padx=6, pady=6)
+        holder = ScrollableFrame(self, padding=6)
+        holder.pack(fill="both", expand=True, padx=6, pady=6)
+        self.tab = SpriteSheetTab(holder.inner, self)
+        self.tab.pack(fill="both", expand=True)
 
         btns = ttk.Frame(self)
         btns.pack(fill="x", padx=6, pady=(0, 6))

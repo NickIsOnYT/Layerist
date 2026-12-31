@@ -2,6 +2,7 @@
 
 import os
 import tkinter as tk
+import weakref
 from tkinter import ttk, colorchooser
 
 from PIL import Image, ImageTk, ImageDraw
@@ -44,8 +45,15 @@ def center_dialog(widget):
     first frame."""
     try:
         widget.update_idletasks()
+        # use the real geometry size, not winfo_req* — scrollable
+        # content (canvas window items) doesn't propagate its requested
+        # size, so req can be far smaller than the actual window
+        parts = widget.geometry().split("+")[0].split("x")
+        w, h = int(parts[0]), int(parts[1])
+    except Exception:
         w = widget.winfo_reqwidth()
         h = widget.winfo_reqheight()
+    try:
         parent = widget.master
         if isinstance(parent, tk.Misc) and parent is not widget \
                 and parent.winfo_exists():
@@ -233,6 +241,93 @@ class SizeDialog(tk.Toplevel):
             return
         self.result = (w, h)
         self.destroy()
+
+
+class ScrollableFrame(ttk.Frame):
+    """Vertical-scroll container — put content in .inner.
+
+    Wheel scrolling uses one global bind_all dispatcher (the same
+    pattern as the app's panels): <MouseWheel> doesn't propagate through
+    bindtags reliably, so each frame registers itself and the dispatcher
+    scrolls whichever frame is actually under the pointer. "break" keeps
+    the event from reaching the panel handlers."""
+
+    _registry = []        # weakrefs to live instances
+    _wheel_bound = False
+
+    def __init__(self, parent, padding=8, **kw):
+        super().__init__(parent, **kw)
+        pal = palette_of(self)
+        self.canvas = tk.Canvas(self, highlightthickness=0,
+                                bg=pal.get("panel", "#1f1f1f"))
+        self.vsb = ttk.Scrollbar(self, orient="vertical",
+                                 command=self.canvas.yview)
+        self.inner = ttk.Frame(self.canvas, padding=padding)
+        self.inner.bind("<Configure>", lambda e: self._sync())
+        self._win = self.canvas.create_window(
+            (0, 0), window=self.inner, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vsb.pack(side="right", fill="y")
+        self.canvas.bind("<Configure>", self._sync)
+        ScrollableFrame._registry.append(weakref.ref(self))
+        if not ScrollableFrame._wheel_bound:
+            ScrollableFrame._wheel_bound = True
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.bind_all(seq, ScrollableFrame._dispatch_wheel)
+
+    def _sync(self, event=None):
+        """Size the inner frame to the canvas width and at least the
+        viewport height, so expand-widgets fill when content is short
+        and the scrollbar appears only when content is tall."""
+        try:
+            w = self.canvas.winfo_width()
+            ch = self.canvas.winfo_height()
+            if w > 1:
+                self.canvas.itemconfigure(self._win, width=w)
+            # inner's requested height is the true content height —
+            # bbox("all") would reflect the item height we set and
+            # could never shrink back
+            need = self.inner.winfo_reqheight()
+            if ch > 1:
+                self.canvas.itemconfigure(
+                    self._win, height=max(need, ch))
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _contains_pointer(self):
+        """True when the mouse pointer is over this frame's canvas."""
+        try:
+            px, py = self.canvas.winfo_pointerxy()
+            rx, ry = self.canvas.winfo_rootx(), self.canvas.winfo_rooty()
+            return (rx <= px <= rx + self.canvas.winfo_width()
+                    and ry <= py <= ry + self.canvas.winfo_height())
+        except Exception:
+            return False
+
+    def _do_scroll(self, event):
+        if getattr(event, "delta", 0):
+            delta = -int(event.delta / 120) * 3
+        else:
+            delta = -1 if event.num == 4 else 1
+        self.canvas.yview_scroll(delta, "units")
+
+    @staticmethod
+    def _dispatch_wheel(event):
+        # prune dead refs, then scroll the frame under the pointer
+        live = []
+        for ref in list(ScrollableFrame._registry):
+            sf = ref()
+            if sf is None or not sf.winfo_exists():
+                ScrollableFrame._registry.remove(ref)
+            else:
+                live.append(sf)
+        for sf in live:
+            if sf._contains_pointer():
+                sf._do_scroll(event)
+                return "break"
+        return None
 
 
 class ChoiceDialog(tk.Toplevel):

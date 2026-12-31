@@ -3,8 +3,8 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-from .dialogs import (AskDialog, ask_color, color_to_hex, palette_of,
-                      enable_dark_titlebar, app_icon_image)
+from .dialogs import (AskDialog, ScrollableFrame, ask_color, color_to_hex,
+                      palette_of, enable_dark_titlebar, app_icon_image)
 
 
 class SettingsDialog(tk.Toplevel):
@@ -29,7 +29,10 @@ class SettingsDialog(tk.Toplevel):
         self.app = app
         self.settings = app.settings
         self.title("Settings")
-        self.geometry("560x480")
+        # clamp to the screen so the Save row can't open off-screen
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry("%dx%d" % (min(620, max(320, sw - 60)),
+                                 min(540, max(320, sh - 120))))
         self.transient(parent)
         pal = palette_of(parent)
         self.configure(bg=pal["bg"])
@@ -60,8 +63,9 @@ class SettingsDialog(tk.Toplevel):
 
     # ------------------------------------------------------------------
     def _build_general(self, nb):
-        tab = ttk.Frame(nb, padding=10)
-        nb.add(tab, text=" General ")
+        scroll = ScrollableFrame(nb, padding=10)
+        nb.add(scroll, text=" General ")
+        tab = scroll.inner
         s = self.settings.data
 
         ttk.Label(tab, text="Theme:").grid(row=0, column=0, sticky="w", pady=4)
@@ -100,11 +104,12 @@ class SettingsDialog(tk.Toplevel):
 
     # ------------------------------------------------------------------
     def _build_keybinds(self, nb):
-        tab = ttk.Frame(nb, padding=10)
-        nb.add(tab, text=" Keybinds ")
+        scroll = ScrollableFrame(nb, padding=10)
+        nb.add(scroll, text=" Keybinds ")
+        inner = scroll.inner
 
-        top = ttk.Frame(tab)
-        top.pack(fill="x", pady=(0, 6))
+        top = ttk.Frame(inner)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="Preset:").pack(side="left")
         self.preset_var = tk.StringVar()
         self.preset_box = ttk.Combobox(top, textvariable=self.preset_var,
@@ -116,34 +121,20 @@ class SettingsDialog(tk.Toplevel):
         ttk.Button(top, text="Save preset...",
                    command=self._save_preset).pack(side="left", padx=2)
 
-        pal = palette_of(self)
-        canvas = tk.Canvas(tab, highlightthickness=0,
-                           bg=pal.get("panel", "#1f1f1f"))
-        vsb = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
-        inner = ttk.Frame(canvas)
-        inner.bind("<Configure>", lambda e: canvas.configure(
-            scrollregion=canvas.bbox("all")))
-        win = canvas.create_window((0, 0), window=inner, anchor="nw")
-        canvas.configure(yscrollcommand=vsb.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(
-            win, width=e.width))
-
         self.key_vars = {}
         kb = self.settings.data.get("keybinds", {})
         for i, (action, label) in enumerate(self.ACTION_LABELS.items()):
-            ttk.Label(inner, text=label).grid(row=i, column=0, sticky="w",
-                                              padx=4, pady=2)
+            ttk.Label(inner, text=label).grid(row=i + 1, column=0,
+                                              sticky="w", padx=4, pady=2)
             var = tk.StringVar(value=kb.get(action, ""))
-            ttk.Entry(inner, textvariable=var, width=18).grid(row=i, column=1,
-                                                             padx=4)
+            ttk.Entry(inner, textvariable=var, width=18).grid(row=i + 1,
+                                                             column=1, padx=4)
             self.key_vars[action] = var
 
         ttk.Label(inner, text="Format: e.g. Control-s, Control-Shift-z, "
                               "Up, F5", foreground="#888").grid(
-            row=len(self.ACTION_LABELS), column=0, columnspan=2, sticky="w",
-            padx=4, pady=(8, 0))
+            row=len(self.ACTION_LABELS) + 1, column=0, columnspan=2,
+            sticky="w", padx=4, pady=(8, 0))
 
     def _refresh_presets(self):
         presets = self.settings.data.get("keybind_presets", {})
@@ -168,8 +159,9 @@ class SettingsDialog(tk.Toplevel):
 
     # ------------------------------------------------------------------
     def _build_defaults(self, nb):
-        tab = ttk.Frame(nb, padding=10)
-        nb.add(tab, text=" Defaults ")
+        scroll = ScrollableFrame(nb, padding=10)
+        nb.add(scroll, text=" Defaults ")
+        tab = scroll.inner
         s = self.settings.data
         nc = s.get("new_canvas", {})
         ad = s.get("animation_defaults", {})
