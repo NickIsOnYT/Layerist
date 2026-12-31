@@ -259,8 +259,11 @@ class SettingsDialog(tk.Toplevel):
         self.nc_bg_btn.configure(bg=color_to_hex(self.nc_bg))
 
     def _anim_preset_data(self):
-        return {"fps": float(self.ad_fps.get() or 10),
-                "paths": [], "bg": list(self.nc_bg)}
+        try:
+            fps = float(self.ad_fps.get() or 10)
+        except ValueError:
+            fps = 10.0
+        return {"fps": fps, "paths": [], "bg": list(self.nc_bg)}
 
     def _refresh_anim_presets(self):
         presets = self.settings.data.get("anim_presets", {})

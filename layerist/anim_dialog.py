@@ -27,14 +27,14 @@ class AnimationDialog(tk.Toplevel):
         self.configure(bg=pal["bg"])
         enable_dark_titlebar(self, dark=pal.get("dark", True))
 
-        nb = ttk.Notebook(self)
-        nb.pack(fill="both", expand=True, padx=6, pady=6)
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=6, pady=6)
 
-        self.frames_tab = FramesTab(nb, self)
-        nb.add(self.frames_tab, text=" Frames ")
+        self.frames_tab = FramesTab(self.nb, self)
+        self.nb.add(self.frames_tab, text=" Frames ")
 
-        self.sheet_tab = SpriteSheetTab(nb, self)
-        nb.add(self.sheet_tab, text=" Sprite Sheet ")
+        self.sheet_tab = SpriteSheetTab(self.nb, self)
+        self.nb.add(self.sheet_tab, text=" Sprite Sheet ")
 
         btns = ttk.Frame(self)
         btns.pack(fill="x", padx=6, pady=(0, 6))
@@ -43,9 +43,13 @@ class AnimationDialog(tk.Toplevel):
         ttk.Button(btns, text="Close", command=self.destroy).pack(side="right")
 
     def _add_layer(self):
-        nb = self.children  # not needed; ask active tab
-        # Determine which tab produced frames
-        if self.sheet_tab.produces_frames():
+        # use whichever tab is actually visible — a populated sprite
+        # sheet must not hijack frames built in the Frames tab
+        if self.nb.index(self.nb.select()) == 1:
+            if not self.sheet_tab.produces_frames():
+                messagebox.showinfo("Animation", "No frames defined on "
+                                    "the Sprite Sheet tab.", parent=self)
+                return
             frames, fps, ms = self.sheet_tab.get_animation()
         else:
             frames, fps, ms = self.frames_tab.get_animation()
@@ -275,6 +279,7 @@ class SpriteSheetTab(tk.Frame):
         self.rows = tk.IntVar(value=1)
         self.frames = []           # list of (x,y,w,h) in image coords; None entry = full
         self.sel_frame = None
+        self._next_idx = 0         # next grid cell — survives deletions
         self.mode = "none"         # 'none' | 'edit_frame' | 'box' | 'polygon' | 'lasso'
         self.drag_start = None
         self.drag_rect = None
@@ -353,6 +358,7 @@ class SpriteSheetTab(tk.Frame):
         self.rows.set(max(1, round(self.image.height /
                                    max(1, self.image.width / 4))))
         self.frames = []
+        self._next_idx = 0
         self.frame_list.delete(0, "end")
         self._redraw()
         self.status.set(f"{os.path.basename(path)} — {self.image.width}x{self.image.height}")
@@ -438,10 +444,12 @@ class SpriteSheetTab(tk.Frame):
         if self.image is None:
             self.status.set("Open a sprite sheet image first.")
             return
-        # add next grid cell as a frame
+        # add next grid cell as a frame — a dedicated counter so deleting
+        # a middle frame can't make the next add reuse an occupied cell
         cols, rows = self.cols.get(), self.rows.get()
         iw, ih = self.image.width, self.image.height
-        idx = len(self.frames)
+        idx = self._next_idx
+        self._next_idx += 1
         c, r = idx % cols, idx // cols
         if c >= cols or r >= rows:
             # fall back to full image

@@ -17,6 +17,7 @@ class FolderPanel(tk.Frame):
         self.root_path = None
         self.folder_states = {}   # abspath -> expanded bool
         self._thumbs = []         # keep refs
+        self._thumb_cache = {}    # (path, mtime, size) -> PhotoImage
         self._pal = app.palette()
 
         self._bar = tk.Frame(self, bg=self._pal["panel"])
@@ -61,6 +62,7 @@ class FolderPanel(tk.Frame):
             self.root_path = path
             self.path_lbl.configure(text=path)
             self.folder_states = {}
+            self._thumb_cache.clear()
             self.refresh()
 
     def refresh(self):
@@ -75,8 +77,15 @@ class FolderPanel(tk.Frame):
             return
         self._scan(self.root_path, 0)
 
-    def _scan(self, path, depth):
+    def _scan(self, path, depth, _seen=None):
         """Render folders (collapsible) then images at this level."""
+        if _seen is None:
+            _seen = set()
+        # guard against symlink/junction cycles
+        rp = os.path.realpath(path)
+        if rp in _seen:
+            return
+        _seen = _seen | {rp}
         pal = self.app.palette()
         try:
             entries = sorted(os.listdir(path), key=lambda s: s.lower())
@@ -103,7 +112,7 @@ class FolderPanel(tk.Frame):
             for w in row.winfo_children():
                 w.bind("<Button-1>", lambda e, p=full: self._toggle_folder(p))
             if expanded:
-                self._scan(full, depth + 1)
+                self._scan(full, depth + 1, _seen)
 
         for f in files:
             full = os.path.join(path, f)
@@ -136,6 +145,16 @@ class FolderPanel(tk.Frame):
             pass
 
     def _make_thumb(self, path):
+        # cache by path+mtime+size so palette changes / panel toggles
+        # don't re-decode every image in the tree
+        try:
+            st = os.stat(path)
+            key = (path, st.st_mtime, st.st_size)
+        except OSError:
+            key = (path, None, None)
+        ent = self._thumb_cache.get(key)
+        if ent is not None:
+            return ent
         try:
             img = Image.open(path)
             img.thumbnail((THUMB, THUMB))
@@ -143,6 +162,9 @@ class FolderPanel(tk.Frame):
                 img = img.convert("RGBA")
             photo = ImageTk.PhotoImage(img)
             self._thumbs.append(photo)
+            if len(self._thumb_cache) > 1000:
+                self._thumb_cache.clear()
+            self._thumb_cache[key] = photo
             return photo
         except Exception:
             return None

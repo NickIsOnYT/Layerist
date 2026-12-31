@@ -1,6 +1,7 @@
 """Right-side layers panel."""
 
 import tkinter as tk
+import weakref
 from tkinter import ttk, filedialog
 
 from PIL import Image, ImageTk
@@ -21,7 +22,7 @@ class LayerPanel(tk.Frame):
         self.app = app
         self.rows = {}          # id(layer) -> row frame
         self._drag = None       # {'layer': Layer, 'y0': int, 'moved': bool}
-        self._thumb_cache = {}  # (id(img), w, h) -> PhotoImage
+        self._thumb_cache = {}  # (id(layer), fidx, w, h) -> (PhotoImage, ref)
 
         top = tk.Frame(self, bg=app.palette()["panel"])
         top.pack(fill="x", padx=4, pady=4)
@@ -144,12 +145,20 @@ class LayerPanel(tk.Frame):
         img = layer.current_frame()
         if img is None:
             return None
-        # key on the layer object + frame + size: id(img) gets reused by
-        # the allocator after undo/transform and returns stale thumbs
+        # key on the layer + frame + size; the cached entry also stores a
+        # weakref to the exact image so a same-size transform (which keeps
+        # w/h identical) can't return a stale thumb, and id() reuse can't
+        # either (a dead weakref never matches a new object)
         key = (id(layer), getattr(layer, "frame_idx", 0) or 0,
                img.width, img.height)
-        if key in self._thumb_cache:
-            return self._thumb_cache[key]
+        ent = self._thumb_cache.get(key)
+        if ent is not None:
+            photo, ref = ent
+            try:
+                if ref() is img:
+                    return photo
+            except TypeError:
+                pass
         t = img.copy()
         if t.mode != "RGBA":
             t = t.convert("RGBA")
@@ -160,7 +169,11 @@ class LayerPanel(tk.Frame):
         photo = ImageTk.PhotoImage(tile)
         if len(self._thumb_cache) > 200:
             self._thumb_cache.clear()
-        self._thumb_cache[key] = photo
+        try:
+            ref = weakref.ref(img)
+        except TypeError:
+            ref = lambda: img  # un-weakref-able image: pin it instead
+        self._thumb_cache[key] = (photo, ref)
         return photo
 
     def _hover(self, row, on):
@@ -195,12 +208,13 @@ class LayerPanel(tk.Frame):
 
     # ------------------------------------------------------------------
     def _toggle(self, layer):
+        # expand/collapse is a view preference, not a document edit
         layer.expanded = not layer.expanded
-        self.app.push_undo()
         self.refresh()
         self.app.redraw()
 
     def _toggle_visible(self, layer):
+        self.app.push_undo()
         layer.visible = not layer.visible
         self.app.redraw()
         self.refresh()
@@ -310,6 +324,11 @@ class LayerPanel(tk.Frame):
         self._indicator.pack_forget()
         self._clear_highlight()
         if not drag["moved"]:
+            return
+        # releasing outside the list cancels the drag — otherwise the
+        # layer would jump to the bottom of its parent
+        iy = self.inner.winfo_rooty()
+        if not (iy <= event.y_root < iy + self.inner.winfo_height()):
             return
         target = self._row_at_y(event.y_root)
         above = False

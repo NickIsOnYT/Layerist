@@ -173,10 +173,109 @@ class AskDialog(tk.Toplevel):
             try:
                 v = int(v)
             except ValueError:
+                self.bell()
                 return
             if self.minvalue is not None and v < self.minvalue:
+                self.bell()
                 return
         self.result = v
+        self.destroy()
+
+
+class SizeDialog(tk.Toplevel):
+    """Themed width x height prompt. Blocks; .result is (w, h) or None."""
+
+    def __init__(self, parent, title, prompt_w="Width:", prompt_h="Height:",
+                 initial=(800, 600), minvalue=1):
+        super().__init__(parent)
+        self.title(title)
+        self.resizable(False, False)
+        self.result = None
+        self.minvalue = minvalue
+        self.transient(parent)
+        self.grab_set()
+        pal = palette_of(parent)
+        self.configure(bg=pal["bg"])
+        enable_dark_titlebar(self, dark=pal.get("dark", True))
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=prompt_w).grid(row=0, column=0, sticky="w")
+        self.w_var = tk.StringVar(value=str(initial[0]))
+        w_ent = ttk.Entry(frm, textvariable=self.w_var, width=10)
+        w_ent.grid(row=0, column=1, padx=(6, 16))
+        ttk.Label(frm, text=prompt_h).grid(row=0, column=2, sticky="w")
+        self.h_var = tk.StringVar(value=str(initial[1]))
+        h_ent = ttk.Entry(frm, textvariable=self.h_var, width=10)
+        h_ent.grid(row=0, column=3, padx=(6, 0))
+        btns = ttk.Frame(frm)
+        btns.grid(row=1, column=0, columnspan=4, pady=(10, 0))
+        ttk.Button(btns, text="OK", width=8,
+                   command=self._ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", width=8,
+                   command=self.destroy).pack(side="left")
+        for ent in (w_ent, h_ent):
+            ent.bind("<Return>", lambda e: self._ok())
+            ent.bind("<Escape>", lambda e: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        w_ent.focus_set()
+        w_ent.select_range(0, "end")
+        self.wait_window(self)
+
+    def _ok(self):
+        try:
+            w = int(self.w_var.get().strip())
+            h = int(self.h_var.get().strip())
+        except ValueError:
+            self.bell()
+            return
+        if w < self.minvalue or h < self.minvalue:
+            self.bell()
+            return
+        self.result = (w, h)
+        self.destroy()
+
+
+class ChoiceDialog(tk.Toplevel):
+    """Themed dropdown prompt (replaces free-text entry where a fixed
+    set of values applies). Blocks until closed; .result is the selected
+    str, or None on cancel."""
+
+    def __init__(self, parent, title, prompt, values, initialvalue=None):
+        super().__init__(parent)
+        self.title(title)
+        self.resizable(False, False)
+        self.result = None
+        self.values = list(values)
+        self.transient(parent)
+        self.grab_set()
+        pal = palette_of(parent)
+        self.configure(bg=pal["bg"])
+        enable_dark_titlebar(self, dark=pal.get("dark", True))
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=prompt).pack(anchor="w")
+        initial = initialvalue if initialvalue in self.values \
+            else (self.values[0] if self.values else "")
+        self.var = tk.StringVar(value=initial)
+        self.cb = ttk.Combobox(frm, textvariable=self.var,
+                               values=self.values, state="readonly",
+                               width=28)
+        self.cb.pack(fill="x", pady=6)
+        self.cb.focus_set()
+        btns = ttk.Frame(frm)
+        btns.pack(pady=(4, 0))
+        ttk.Button(btns, text="OK", width=8,
+                   command=self._ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", width=8,
+                   command=self.destroy).pack(side="left")
+        for w in (self.cb, frm):
+            w.bind("<Return>", lambda e: self._ok())
+            w.bind("<Escape>", lambda e: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.wait_window(self)
+
+    def _ok(self):
+        self.result = self.var.get()
         self.destroy()
 
 

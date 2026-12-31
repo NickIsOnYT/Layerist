@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -19,10 +20,12 @@ from .layer_dialog import LayerDialog
 from .anim_dialog import AnimationDialog, SpriteSheetDialog
 from .settings_dialog import SettingsDialog
 from .export import ExportDialog
-from .dialogs import (AskDialog, NewCanvasDialog, ask_color,
-                      color_to_hex)
+from .dialogs import (AskDialog, ChoiceDialog, NewCanvasDialog, SizeDialog,
+                      ask_color, color_to_hex)
 
 ZOOMS = ["25%", "50%", "Fit", "100%", "200%", "400%"]
+SCALE_MODES = ("nearest", "bilinear", "bicubic", "lanczos",
+               "hamming", "box")
 
 
 class LayeristApp(tk.Tk):
@@ -48,6 +51,32 @@ class LayeristApp(tk.Tk):
         self._play_after = None
         self.playing = False
         self.preview_window = None
+        self._anim_next = {}        # layer -> next frame time (playback)
+        self._wheel_acc = 0.0       # coalesced wheel-zoom steps
+        self._wheel_pos = None      # last cursor pos for wheel zoom
+        self._wheel_job = None      # pending flush after() id
+        self._content_imgs = []     # pins image ids used by _content_key
+        self.doc_scale_mode = self.settings.data.get("doc_scale_mode",
+                                                     "nearest")
+
+        # route Tk callback exceptions into the log too (sys.excepthook
+        # never sees them — Tk reports via bgerror/report*_exception)
+        for _attr in ("report_callback_exception", "reportCallbackException"):
+            try:
+                _orig = getattr(self, _attr)
+
+                def _make_rce(orig):
+                    def _rce(exc, val, tb):
+                        try:
+                            self.log.critical("Tk callback exception",
+                                              exc_info=(exc, val, tb))
+                        except Exception:
+                            pass
+                        orig(exc, val, tb)
+                    return _rce
+                setattr(self, _attr, _make_rce(_orig))
+            except Exception:
+                pass
 
         self.title("Layerist")
         self.geometry("1280x800")
@@ -243,16 +272,13 @@ class LayeristApp(tk.Tk):
     def _build_menubar(self):
         # Menus are posted from toolbar buttons (native menubar is white)
         m_file = tk.Menu(self, tearoff=0)
-        m_file.add_command(label="New Canvas...", command=self.new_canvas,
-                           accelerator="Ctrl+N")
-        m_file.add_command(label="Open XML...", command=self.open_project,
-                           accelerator="Ctrl+O")
+        m_file.add_command(label="New Canvas...", command=self.new_canvas)
+        m_file.add_command(label="Open XML...", command=self.open_project)
         m_file.add_command(label="Save", command=self.save_project,
                            accelerator="Ctrl+S")
         m_file.add_command(label="Save As...", command=self.save_project_as)
         m_file.add_separator()
-        m_file.add_command(label="Export...", command=self.export_dialog,
-                           accelerator="Ctrl+E")
+        m_file.add_command(label="Export...", command=self.export_dialog)
         m_file.add_separator()
         m_file.add_command(label="Exit", command=self.on_close)
 
@@ -388,6 +414,7 @@ class LayeristApp(tk.Tk):
             return
         self.redo_stack.append(self.doc.snapshot())
         self.doc.restore(self.undo_stack.pop())
+        self._clear_gestures()
         self._fixup_selection()
         self.layer_panel.refresh()
         self.redraw()
@@ -397,9 +424,19 @@ class LayeristApp(tk.Tk):
             return
         self.undo_stack.append(self.doc.snapshot())
         self.doc.restore(self.redo_stack.pop())
+        self._clear_gestures()
         self._fixup_selection()
         self.layer_panel.refresh()
         self.redraw()
+
+    def _clear_gestures(self):
+        """Drop in-flight interaction state (transform preview writes into
+        layer objects that a doc restore replaces with clones)."""
+        self._transform = None
+        self._drag = None
+        self._pan = None
+        self._snap_guides = (None, None)
+        self._anim_next.clear()
 
     def _fixup_selection(self):
         if self.selected_layer and self.selected_layer not in list(
@@ -526,6 +563,12 @@ class LayeristApp(tk.Tk):
         self._clipboard = layer.clone(deep_images=True)
         self.status_lbl.configure(text=f"Copied {layer.name}")
 
+    def duplicate_layer(self):
+        if self.selected_layer is None:
+            return
+        self.copy_layer(self.selected_layer)
+        self.paste_layer()
+
     def paste_layer(self):
         if not self._clipboard:
             return
@@ -543,8 +586,15 @@ class LayeristApp(tk.Tk):
         if layer.locked:
             messagebox.showinfo("Locked", "This layer is locked.", parent=self)
             return
+        # an in-flight transform/drag on this layer would keep writing to
+        # an orphaned object after removal
+        if self._transform is not None and self._transform["layer"] is layer:
+            self._transform = None
+        if self._drag is not None and self._drag["layer"] is layer:
+            self._drag = None
         self.push_undo()
         self.doc.remove_layer(layer)
+        self._fixup_selection()
         if self.selected_layer is layer:
             self.selected_layer = None
         self.layer_panel.refresh()
@@ -555,23 +605,30 @@ class LayeristApp(tk.Tk):
         """Reorder drag-and-drop from the layer panel."""
         if drag_layer.locked or (target_layer and target_layer.locked):
             return
-        self.push_undo()
+        if target_layer is drag_layer:
+            return
+        # dropping a folder into its own subtree would create a cycle
+        if drag_layer.is_folder and target_layer is not None and \
+                self._is_within(drag_layer, target_layer):
+            return
         # find parent list containing drag_layer
         parent = self._parent_list(drag_layer)
         if parent is None:
             return
+        self.push_undo()
         parent.remove(drag_layer)
         if target_layer is not None and target_layer.is_folder:
             target_layer.children.append(drag_layer)
             target_layer.expanded = True
         elif target_layer is not None:
             tparent = self._parent_list(target_layer)
-            if tparent is not None and tparent is parent:
+            if tparent is not None:
+                # 'above' visually => higher paint index (insert after);
+                # below => lower index (insert before). Works across
+                # parents too — the layer lands next to its target.
                 try:
                     idx = tparent.index(target_layer)
-                    # 'above' visually => higher paint index (insert after);
-                    # below => lower index (insert before)
-                    parent.insert(idx + 1 if above else idx, drag_layer)
+                    tparent.insert(idx + 1 if above else idx, drag_layer)
                 except ValueError:
                     parent.append(drag_layer)
             else:
@@ -581,6 +638,15 @@ class LayeristApp(tk.Tk):
             parent.insert(0, drag_layer)
         self.layer_panel.refresh()
         self.redraw()
+
+    def _is_within(self, root, node):
+        """True if `node` is `root` or inside root's folder subtree."""
+        if node is root:
+            return True
+        for c in root.children:
+            if c is node or (c.is_folder and self._is_within(c, node)):
+                return True
+        return False
 
     def _parent_list(self, layer):
         if layer in self.doc.layers:
@@ -604,7 +670,15 @@ class LayeristApp(tk.Tk):
                 "--height", str(opts["height"]),
                 "--bg", ",".join(str(c) for c in opts["bg"])]
         if opts.get("default_layers"):
-            args += ["--layers", ";".join(self.settings.data["default_layers"])]
+            # abspath: the child process runs with the repo as cwd
+            layers = self.settings.data["default_layers"]
+            args += ["--layers",
+                     ";".join(os.path.abspath(p) for p in layers)]
+            folders = self.settings.data.get("default_folders", [])
+            args += ["--folders", ";".join(folders)]
+        else:
+            # explicitly suppress folder defaults for this canvas
+            args += ["--folders", ""]
         subprocess.Popen(args, cwd=os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))))
         # remember defaults
@@ -625,10 +699,15 @@ class LayeristApp(tk.Tk):
             self.log.exception("Open failed for %s", path)
             messagebox.showerror("Open failed", str(exc), parent=self)
             return
+        self.stop_play()
+        self._clear_gestures()
         self.selected_layer = None
         self.undo_stack.clear()
         self.redo_stack.clear()
         self._dirty = False
+        if self.preview_window and self.preview_window.winfo_exists():
+            self.preview_window.destroy()
+            self.preview_window = None
         self.layer_panel.refresh()
         self.redraw()
         self.log.info("Opened project %s", path)
@@ -670,26 +749,25 @@ class LayeristApp(tk.Tk):
             self.redraw()
 
     def canvas_size_dialog(self):
-        w = AskDialog(self, "Width", "Canvas width:",
-                      initialvalue=self.doc.width, numeric=True,
-                      minvalue=1).result
-        if w is None:
+        size = SizeDialog(self, "Canvas size / resolution",
+                          initial=(self.doc.width, self.doc.height)).result
+        if size is None:
             return
-        h = AskDialog(self, "Height", "Canvas height:",
-                      initialvalue=self.doc.height, numeric=True,
-                      minvalue=1).result
-        if h is None:
-            return
+        w, h = size
         self.push_undo()
         self.doc.width, self.doc.height = w, h
         self.redraw()
 
     def scaling_dialog(self):
-        mode = AskDialog(self, "Scaling mode",
-                         "Interpolation: 'nearest' or 'bilinear'").result
-        if mode:
-            self.doc_scale_mode = mode.strip().lower()
-            self.redraw()
+        mode = ChoiceDialog(self, "Scaling mode",
+                            "Interpolation:", SCALE_MODES,
+                            initialvalue=self.doc_scale_mode).result
+        if not mode or mode == self.doc_scale_mode:
+            return
+        self.doc_scale_mode = mode
+        self.settings.data["doc_scale_mode"] = mode
+        self.settings.save()
+        self.redraw()
 
     def open_settings(self):
         SettingsDialog(self, self)
@@ -776,15 +854,20 @@ class LayeristApp(tk.Tk):
         bg = doc.bg
         bgk = tuple(bg) if isinstance(bg, (list, tuple)) else bg
         key = [doc.width, doc.height, bgk]
+        imgs = []
         for l in doc.iter_layers():
             try:
                 img = l.current_frame()
             except Exception:
                 img = None
+            imgs.append(img)
             key.append((l.x, l.y, l.opacity, l.visible, l.preview,
                         l.blend, getattr(l, "frame_idx", 0) or 0,
                         id(img),
                         tuple(sorted(l.channels.items()))))
+        # keep the images alive so their ids can't be recycled by the
+        # allocator and collide with a *different* image's key entry
+        self._content_imgs = imgs
         return tuple(key)
 
     def redraw(self):
@@ -800,7 +883,7 @@ class LayeristApp(tk.Tk):
         dw = max(1, int(full.width * z))
         dh = max(1, int(full.height * z))
         mode = getattr(self, "doc_scale_mode", "nearest")
-        resample = Image.NEAREST if mode != "bilinear" else Image.BILINEAR
+        resample = getattr(Image, str(mode).upper(), Image.NEAREST)
         cw = self.canvas_widget
         w = max(1, cw.winfo_width())
         h = max(1, cw.winfo_height())
@@ -820,8 +903,11 @@ class LayeristApp(tk.Tk):
         dy0 = (vy0 - oy) / z
         dx1 = (vx1 - ox) / z
         dy1 = (vy1 - oy) / z
-        mx = max(48.0, dx1 - dx0)
-        my = max(48.0, dy1 - dy0)
+        # margin is half a viewport per side: enough pan room before a
+        # recrop, but keeps the raster ~2x viewport instead of ~3x
+        # (each PhotoImage conversion costs tens of ms at 10+ MP)
+        mx = max(32.0, (dx1 - dx0) * 0.5)
+        my = max(32.0, (dy1 - dy0) * 0.5)
         cx0 = max(0, int(dx0 - mx))
         cy0 = max(0, int(dy0 - my))
         cx1 = min(full.width, int(dx1 + mx) + 1)
@@ -854,6 +940,14 @@ class LayeristApp(tk.Tk):
         self.status_lbl.configure(text=self._status_text())
 
     def _status_text(self):
+        # keep contextual hints alive — redraw() rewrites this label on
+        # every repaint, which used to erase them immediately
+        if self._transform is not None:
+            return ("Free transform: drag handles to scale/rotate — "
+                    "Enter=commit, Esc=exit")
+        if self._tf_mode:
+            return ("Transform mode: click a layer for handles — "
+                    "Enter=done, Esc=exit")
         sel = self.selected_layer
         if sel:
             return f"{sel.name} — {sel.kind}"
@@ -925,6 +1019,7 @@ class LayeristApp(tk.Tk):
             "orig_cx": layer.x + img.width / 2,
             "orig_cy": layer.y + img.height / 2,
             "mode": None, "move": (0.0, 0.0), "pushed": False,
+            "undo_snap": None,
             "start": None, "anchor": None, "base": None,
             "params": {"sx": 1.0, "sy": 1.0, "angle": 0.0,
                        "fh": False, "fv": False},
@@ -954,6 +1049,12 @@ class LayeristApp(tk.Tk):
             else:
                 layer.image = t["orig"]
             layer.x, layer.y = t["orig_x"], t["orig_y"]
+            # if a drag pushed an undo snapshot and we restored the same
+            # state, drop the now-redundant entry
+            snap = t.get("undo_snap")
+            if snap is not None and self.undo_stack and \
+                    self.undo_stack[-1] is snap:
+                self.undo_stack.pop()
             self.log.info("Cancelled transform on '%s'", layer.name)
         self._transform = None
         self.layer_panel.refresh()
@@ -1038,6 +1139,13 @@ class LayeristApp(tk.Tk):
             t["handle"] = hit
             pts = self._handles()
             t["anchor"] = pts[self._ANCHOR[hit]]
+            t["anchor_name"] = self._ANCHOR[hit]
+            # press-time positions in view coords: scale ratios are
+            # computed against these so the handle tracks the cursor
+            # absolutely instead of compounding each motion event
+            t["press_handle"] = pts[hit]
+            t["anchor_doc"] = (t["anchor"][0] / self.zoom,
+                               t["anchor"][1] / self.zoom)
             cursors = {"tl": "top_left_corner", "br": "bottom_right_corner",
                        "tr": "top_right_corner", "bl": "bottom_left_corner",
                        "t": "sb_v_double_arrow", "b": "sb_v_double_arrow",
@@ -1051,6 +1159,7 @@ class LayeristApp(tk.Tk):
         if not t.get("pushed"):
             self.push_undo()
             t["pushed"] = True
+            t["undo_snap"] = self.undo_stack[-1]
         vx, vy = self._view_point(event)
         sx0, sy0 = t["start"]
         p = t["params"]
@@ -1093,8 +1202,12 @@ class LayeristApp(tk.Tk):
             corner = h in ("tl", "tr", "bl", "br")
             uniform = corner and not (event.state & 0x1)  # Shift = free
 
-            pts = self._handles()
-            hx, hy = pts[h]
+            # ratios are absolute from the press position — using the
+            # live handle position would compound the scale every event
+            hp = t.get("press_handle")
+            if hp is None:
+                return
+            hx, hy = hp
             dx, dy = hx - ax, hy - ay
             # per-axis ratios; edge handles have one degenerate axis
             rx = (vx - ax) / dx if abs(dx) > 1e-6 else None
@@ -1142,6 +1255,32 @@ class LayeristApp(tk.Tk):
         img = layer.current_frame()
         layer.x = int(round(t["orig_cx"] - img.width / 2)) + int(t["move"][0])
         layer.y = int(round(t["orig_cy"] - img.height / 2)) + int(t["move"][1])
+        # pin the anchor point: the drag math assumes scaling happens
+        # around the opposite handle, but transform_image scales around
+        # the center — shift the layer so the anchor stays put
+        if t["mode"] == "scale":
+            ad = t.get("anchor_doc")
+            an = t.get("anchor_name")
+            if ad is not None and an and img is not None:
+                w, hh = img.width, img.height
+                if an == "tl":
+                    cx, cy = layer.x, layer.y
+                elif an == "tr":
+                    cx, cy = layer.x + w, layer.y
+                elif an == "bl":
+                    cx, cy = layer.x, layer.y + hh
+                elif an == "br":
+                    cx, cy = layer.x + w, layer.y + hh
+                elif an == "t":
+                    cx, cy = layer.x + w / 2, layer.y
+                elif an == "b":
+                    cx, cy = layer.x + w / 2, layer.y + hh
+                elif an == "l":
+                    cx, cy = layer.x, layer.y + hh / 2
+                else:  # "r"
+                    cx, cy = layer.x + w / 2, layer.y + hh / 2
+                layer.x = int(round(layer.x + ad[0] - cx))
+                layer.y = int(round(layer.y + ad[1] - cy))
 
     def _draw_transform_overlay(self):
         t = self._transform
@@ -1221,13 +1360,18 @@ class LayeristApp(tk.Tk):
             return
         dx, dy = self._canvas_point(event)
         hit = self._hit_layer(dx, dy)
-        if hit and not hit.locked:
+        if hit is not None and hit.current_frame() is not None:
+            # click selects; dragging only works on an already-selected
+            # layer, so a stray press can't move anything by accident
+            already = self.selected_layer is hit
             self.selected_layer = hit
             self.layer_panel.refresh()
-            img = hit.current_frame()
-            self._drag = {"layer": hit, "ox": dx - hit.x, "oy": dy - hit.y,
-                          "start": (hit.x, hit.y), "moved": False}
-            self.push_undo()
+            if already and not hit.locked:
+                img = hit.current_frame()
+                self._drag = {"layer": hit, "ox": dx - hit.x,
+                              "oy": dy - hit.y,
+                              "start": (hit.x, hit.y), "moved": False,
+                              "pushed": False}
         else:
             self.selected_layer = None
             self.layer_panel.refresh()
@@ -1251,7 +1395,15 @@ class LayeristApp(tk.Tk):
             self._snap_guides = (gx, gy)
         else:
             self._snap_guides = (None, None)
-        layer.x, layer.y = int(nx), int(ny)
+        tx, ty = int(nx), int(ny)
+        if tx == layer.x and ty == layer.y:
+            return
+        # undo is pushed lazily on the first real move, not on press —
+        # a click without a drag leaves no undo entry and keeps redo
+        if not self._drag.get("pushed"):
+            self.push_undo()
+            self._drag["pushed"] = True
+        layer.x, layer.y = tx, ty
         self._drag["moved"] = True
         self.redraw()
 
@@ -1267,7 +1419,7 @@ class LayeristApp(tk.Tk):
     def _snap_geom(self, w, h, nx, ny, skip):
         """Snap rect (w,h) at (nx,ny) to doc edges/center/other layers.
         Returns (nx, ny, guide_x, guide_y)."""
-        thr = self.settings.data.get("snap_threshold", 6) / self.zoom
+        thr = max(0.0, self.settings.data.get("snap_threshold", 6)) / self.zoom
         # candidate x positions for layer left/center/right
         xs = [nx, nx + w / 2, nx + w]
         targets_x = [0, self.doc.width / 2, self.doc.width]
@@ -1323,20 +1475,39 @@ class LayeristApp(tk.Tk):
         self.redraw()
 
     def on_wheel(self, event):
-        # scroll wheel zooms about the cursor
+        # scroll wheel zooms about the cursor. Events are coalesced:
+        # each redraw costs tens of ms at high zoom, and wheel repeats
+        # arrive faster than that — rendering per-notch queued up and
+        # made zooming lag. Accumulate the delta and render once.
         if hasattr(event, "delta"):
             steps = event.delta / 120.0
         else:
             steps = 1 if event.num == 4 else -1
         if steps == 0:
             return
+        self._wheel_acc += steps
+        self._wheel_pos = (event.x, event.y)
+        if self._wheel_job is None:
+            self._wheel_job = self.after(40, self._flush_wheel)
+
+    def _flush_wheel(self):
+        self._wheel_job = None
+        acc, pos = self._wheel_acc, self._wheel_pos
+        self._wheel_acc = 0.0
+        self._wheel_pos = None
+        if acc and pos is not None and self.winfo_exists():
+            self._zoom_at(acc, *pos)
+
+    def _zoom_at(self, steps, x, y):
         cw = self.canvas_widget
         old = self._fit_zoom() if self.zoom_var.get() == "Fit" else self.zoom
         new = max(0.02, min(16.0, old * (1.15 ** steps)))
         w = max(1, cw.winfo_width())
         h = max(1, cw.winfo_height())
         # doc point under the cursor (view coords -> doc coords)
-        vx, vy = self._view_point(event)
+        cw = self.canvas_widget
+        vx = cw.canvasx(x) - self._off[0]
+        vy = cw.canvasy(y) - self._off[1]
         dx, dy = vx / old, vy / old
         # canvas-space position of that point after zooming
         dw = self.doc.width * new
@@ -1346,16 +1517,24 @@ class LayeristApp(tk.Tk):
         px = dx * new + nox
         py = dy * new + noy
         # scroll offsets that keep the point under the cursor
-        left = px - event.x
-        top = py - event.y
+        left = px - x
+        top = py - y
         # Tk canvas xview fraction f puts the left edge at f*scrollregion_w
         fx = max(0.0, min((srw - w) / srw, left / srw)) if srw > w else 0.0
         fy = max(0.0, min((srh - h) / srh, top / srh)) if srh > h else 0.0
+        # apply the new scrollregion + scroll position BEFORE redraw:
+        # redraw() ends with update_idletasks(), which flushes Tk's idle
+        # redisplay — doing it after redraw painted an intermediate
+        # "new scrollregion, old scroll offset" frame (the sideways
+        # jump on zoom). Cropping for the final view also means the
+        # bitmap is correct on the first paint.
+        cw.configure(scrollregion=(0, 0, srw, srh))
+        cw.xview_moveto(fx)
+        cw.yview_moveto(fy)
         self.zoom = new
         self.zoom_var.set(f"{new * 100:.0f}%")
         self.redraw()
-        cw.xview_moveto(fx)
-        cw.yview_moveto(fy)
+        self._maybe_recrop()
 
     # ------------------------------------------------------------------
     # middle-mouse pan
@@ -1427,8 +1606,13 @@ class LayeristApp(tk.Tk):
                 continue
             seq = "<" + keyspec + ">"
             if self._key_command(action):
-                self.bind_all(seq, lambda e, a=action: self._run_action(a))
-                self._bound_seqs.append(seq)
+                try:
+                    self.bind_all(seq, lambda e, a=action:
+                                  self._run_action(a))
+                    self._bound_seqs.append(seq)
+                except tk.TclError:
+                    self.log.warning("Invalid keybind %r for action %s",
+                                     keyspec, action)
 
         # arrows always bound for nudging
         for seq, fn in (("<Up>", lambda e: self._nudge(0, -1, e)),
@@ -1456,12 +1640,27 @@ class LayeristApp(tk.Tk):
                                   self.copy_layer(self.selected_layer),
             "paste_layer": self.paste_layer,
             "free_transform": self.toggle_free_transform,
-            "duplicate_layer": lambda: self.selected_layer and
-                                       self.copy_layer(self.selected_layer) or
-                                       self.paste_layer(),
+            "duplicate_layer": self.duplicate_layer,
         }.get(action)
 
+    def _app_keys_ok(self):
+        """Global keybinds must not fire while a dialog/entry has focus —
+        e.g. Delete in a rename box would otherwise delete the layer."""
+        try:
+            fw = self.focus_get()
+        except Exception:
+            return True
+        if fw is None:
+            return True
+        try:
+            # tk.Tk == this main window; Toplevel dialogs are not Tk
+            return isinstance(fw.winfo_toplevel(), tk.Tk)
+        except Exception:
+            return True
+
     def _on_escape(self):
+        if not self._app_keys_ok():
+            return
         if self._transform is not None or self._tf_mode:
             if self._transform is not None:
                 self.cancel_transform()
@@ -1472,6 +1671,8 @@ class LayeristApp(tk.Tk):
             self.stop_play()
 
     def _on_enter(self):
+        if not self._app_keys_ok():
+            return
         if self._transform is not None or self._tf_mode:
             if self._transform is not None:
                 self.commit_transform()
@@ -1480,6 +1681,8 @@ class LayeristApp(tk.Tk):
             self.redraw()
 
     def _run_action(self, action):
+        if not self._app_keys_ok():
+            return
         cmd = self._key_command(action)
         if cmd:
             cmd()
@@ -1494,6 +1697,8 @@ class LayeristApp(tk.Tk):
         self.redraw()
 
     def _nudge(self, dx, dy, event):
+        if not self._app_keys_ok():
+            return
         if not self.selected_layer or self.selected_layer.locked:
             return
         step = 10 if (event.state & 0x1) else 1
@@ -1509,6 +1714,7 @@ class LayeristApp(tk.Tk):
         self.playing = not self.playing
         self.play_btn.configure(text="Pause" if self.playing else "Play")
         if self.playing:
+            self._anim_next.clear()
             self._play_tick()
         elif self._play_after:
             self.after_cancel(self._play_after)
@@ -1526,13 +1732,27 @@ class LayeristApp(tk.Tk):
             return
         anims = [l for l in self.doc.iter_drawables()
                  if l.is_animation and l.frames]
-        delay = 100
-        if anims:
-            delay = int(min(l.frame_duration() for l in anims) * 1000)
-            for l in anims:
+        now = time.monotonic()
+        changed = False
+        next_in = None
+        for l in anims:
+            # each layer advances on its own clock — a 2fps layer must
+            # not play at a sibling's 10fps
+            nt = self._anim_next.get(l)
+            if nt is None:
+                nt = now
+            if now >= nt:
                 l.frame_idx = (l.frame_idx + 1) % len(l.frames)
+                self._anim_next[l] = nt + l.frame_duration()
+                changed = True
+            else:
+                self._anim_next[l] = nt
+            rem = self._anim_next[l] - now
+            next_in = rem if next_in is None else min(next_in, rem)
+        if changed:
             self.redraw()
-        self._play_after = self.after(max(30, delay), self._play_tick)
+        delay = max(0.03, next_in if next_in is not None else 0.1)
+        self._play_after = self.after(int(delay * 1000), self._play_tick)
 
     # ------------------------------------------------------------------
     # folder preview
@@ -1616,6 +1836,7 @@ def main():
     parser.add_argument("--height", type=int)
     parser.add_argument("--bg")
     parser.add_argument("--layers")
+    parser.add_argument("--folders")
     args, _ = parser.parse_known_args()
 
     settings = Settings()
@@ -1635,10 +1856,17 @@ def main():
     if args.bg:
         try:
             doc.bg = tuple(int(c) for c in args.bg.split(","))
+            if len(doc.bg) == 3:
+                doc.bg = doc.bg + (255,)
         except ValueError:
             pass
-    # default layer folders (names, '/' nests)
-    for fpath in settings.data.get("default_folders", []):
+    # default layer folders (names, '/' nests). --folders overrides the
+    # saved list ("" suppresses them for a "no defaults" new canvas);
+    # without the flag the saved defaults still apply at startup.
+    folder_paths = settings.data.get("default_folders", [])
+    if args.folders is not None:
+        folder_paths = [p for p in args.folders.split(";") if p.strip()]
+    for fpath in folder_paths:
         parts = [p for p in fpath.replace("\\", "/").split("/") if p]
         if not parts:
             continue

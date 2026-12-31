@@ -62,8 +62,24 @@ class Settings:
                 with open(path, "r", encoding="utf-8") as f:
                     stored = json.load(f)
                 self._merge(self.data, stored)
+                self._sanitize()
             except Exception:
                 pass
+
+    def _sanitize(self):
+        """Reset keys whose stored type doesn't match the schema — a
+        hand-edited/corrupt settings.json shouldn't crash the app later."""
+        d = self.data
+        for k in ("keybinds", "keybind_presets", "new_canvas",
+                  "animation_defaults", "anim_presets", "pane_widths"):
+            if not isinstance(d.get(k), dict):
+                if k in DEFAULTS:
+                    d[k] = json.loads(json.dumps(DEFAULTS[k]))
+                else:
+                    d[k] = {}
+        for k in ("default_layers", "default_folders"):
+            if not isinstance(d.get(k), list):
+                d[k] = []
 
     def _merge(self, base, stored):
         for k, v in stored.items():

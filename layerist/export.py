@@ -117,15 +117,47 @@ class ExportDialog(tk.Toplevel):
                 frames[0].save(path, save_all=True, append_images=frames[1:],
                                duration=dur, loop=0, disposal=2)
             elif fmt == "mp4":
-                import imageio.v2 as imageio
-                n = max_frames(self.doc)
-                duration = _anim_duration_ms(self.doc) / 1000.0
-                with imageio.get_writer(path, fps=1.0 / duration,
-                                        codec="libx264", quality=8) as writer:
-                    for i in range(n):
-                        img = self.app.render_frame(i).convert("RGB")
-                        writer.append_data(img)
+                self._export_mp4(path, n)
             messagebox.showinfo("Export", f"Saved to {path}", parent=self)
             self.destroy()
         except Exception as exc:
             messagebox.showerror("Export failed", str(exc), parent=self)
+
+    def _export_mp4(self, path, n):
+        duration = _anim_duration_ms(self.doc) / 1000.0
+        fps = 1.0 / duration
+        try:
+            import imageio.v2 as imageio
+            with imageio.get_writer(path, fps=fps, codec="libx264",
+                                    quality=8) as writer:
+                for i in range(n):
+                    img = self.app.render_frame(i).convert("RGB")
+                    writer.append_data(img)
+            return
+        except ImportError:
+            pass
+        # fallback: pipe PNG frames into a system ffmpeg
+        import shutil
+        import subprocess
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError(
+                "MP4 export needs 'imageio' (pip install imageio "
+                "imageio-ffmpeg) or ffmpeg on PATH")
+        cmd = [ffmpeg, "-y", "-f", "image2pipe", "-framerate",
+               f"{fps:.4f}", "-i", "pipe:0",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags",
+               "+faststart", path]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        try:
+            for i in range(n):
+                img = self.app.render_frame(i).convert("RGB")
+                img.save(proc.stdin, "PNG")
+            proc.stdin.close()
+        except Exception:
+            proc.kill()
+            raise
+        if proc.wait() != 0:
+            raise RuntimeError("ffmpeg failed to encode the MP4")

@@ -373,7 +373,15 @@ def load_project(path):
     doc.height = int(root.get("height", 600))
     bg = root.get("bg")
     if bg:
-        doc.bg = tuple(int(c) for c in bg.split(","))
+        vals = []
+        try:
+            vals = [int(c) for c in bg.split(",")]
+        except ValueError:
+            vals = []
+        if len(vals) >= 4:
+            doc.bg = tuple(vals[:4])
+        elif len(vals) == 3:
+            doc.bg = tuple(vals) + (255,)
     doc.layers = [layer_from_xml(el) for el in root if el.tag == "layer"]
     doc.path = path
     return doc
