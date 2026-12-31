@@ -3,7 +3,7 @@
 import tkinter as tk
 from tkinter import ttk
 
-from .dialogs import palette_of
+from .dialogs import palette_of, enable_dark_titlebar
 from .model import transform_image
 
 
@@ -16,7 +16,9 @@ class TransformDialog(tk.Toplevel):
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
-        self.configure(bg=palette_of(parent)["bg"])
+        pal = palette_of(parent)
+        self.configure(bg=pal["bg"])
+        enable_dark_titlebar(self, dark=pal.get("dark", True))
 
         frm = ttk.Frame(self, padding=14)
         frm.pack(fill="both", expand=True)

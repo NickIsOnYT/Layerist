@@ -45,9 +45,14 @@ class FolderPanel(tk.Frame):
         self._empty.pack(fill="x", padx=4, pady=4)
 
     def _on_wheel(self, e):
-        # only scroll when this panel is visible
-        if self.winfo_viewable():
-            self.canvas.yview_scroll(-1 * (e.delta // 120), "units")
+        # bind_all fires app-wide; only scroll when pointer is over us
+        c = self.canvas
+        if not c.winfo_viewable():
+            return
+        x0, y0 = c.winfo_rootx(), c.winfo_rooty()
+        if x0 <= e.x_root < x0 + c.winfo_width() and \
+                y0 <= e.y_root < y0 + c.winfo_height():
+            c.yview_scroll(-1 * (e.delta // 120), "units")
 
     # ------------------------------------------------------------------
     def open_folder(self):

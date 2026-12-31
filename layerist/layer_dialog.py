@@ -22,6 +22,10 @@ class LayerDialog(tk.Toplevel):
         self.configure(bg=pal["bg"])
         enable_dark_titlebar(self, dark=pal.get("dark", True))
 
+        # snapshot for cancel + undo (values are applied live as edited)
+        self._orig = self._capture()
+        self._doc_snap = app.doc.snapshot()
+
         frm = ttk.Frame(self, padding=12)
         frm.pack(fill="both", expand=True)
 
@@ -35,6 +39,7 @@ class LayerDialog(tk.Toplevel):
                         variable=self.locked_var).grid(row=1, column=0,
                                                        columnspan=2, sticky="w")
 
+        self._vars = [self.name_var, self.locked_var]
         if not layer.is_folder:
             ttk.Label(frm, text="Blend mode:").grid(row=2, column=0, sticky="w")
             self.blend_var = tk.StringVar(value=layer.blend)
@@ -44,12 +49,12 @@ class LayerDialog(tk.Toplevel):
 
             ttk.Label(frm, text="Opacity:").grid(row=3, column=0, sticky="w")
             self.opacity_var = tk.IntVar(value=layer.opacity)
+            self._op_label = ttk.Label(frm, text=f"{layer.opacity}%")
             ttk.Scale(frm, from_=0, to=100, variable=self.opacity_var,
                       orient="horizontal", length=160,
                       command=lambda v: self._op_label.configure(
-                          text=str(int(float(v)) + "%"))).grid(
+                          text=f"{int(float(v))}%")).grid(
                 row=3, column=1, sticky="w")
-            self._op_label = ttk.Label(frm, text=f"{layer.opacity}%")
             self._op_label.grid(row=3, column=2)
 
             ttk.Label(frm, text="Channels:").grid(row=4, column=0, sticky="w")
@@ -79,14 +84,44 @@ class LayerDialog(tk.Toplevel):
                 ttk.Entry(frm, textvariable=self.ms_var, width=8).grid(
                     row=6, column=3, sticky="w")
 
+            self._vars += [self.blend_var, self.opacity_var,
+                           self.preview_var, *self.ch_vars.values()]
+            if layer.is_animation:
+                self._vars += [self.fps_var, self.ms_var]
+
+        for var in self._vars:
+            var.trace_add("write", lambda *a: self._live())
+
         btns = ttk.Frame(frm)
         btns.grid(row=10, column=0, columnspan=4, pady=(12, 0))
         ttk.Button(btns, text="OK", command=self._ok).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left")
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        ttk.Button(btns, text="Cancel", command=self._cancel).pack(
+            side="left")
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
 
-    def _ok(self):
-        self.app.push_undo()
+    # ------------------------------------------------------------------
+    def _capture(self):
+        l = self.layer
+        d = {"name": l.name, "locked": l.locked}
+        if not l.is_folder:
+            d.update(blend=l.blend, opacity=l.opacity,
+                     channels=dict(l.channels), preview=l.preview)
+            if l.is_animation:
+                d.update(fps=l.fps, frame_ms=l.frame_ms)
+        return d
+
+    def _restore(self):
+        l = self.layer
+        o = self._orig
+        l.name, l.locked = o["name"], o["locked"]
+        if not l.is_folder:
+            l.blend, l.opacity = o["blend"], o["opacity"]
+            l.channels, l.preview = dict(o["channels"]), o["preview"]
+            if l.is_animation:
+                l.fps, l.frame_ms = o["fps"], o["frame_ms"]
+
+    def _live(self):
+        """Apply current widget values to the layer and repaint."""
         layer = self.layer
         layer.name = self.name_var.get() or layer.name
         layer.locked = self.locked_var.get()
@@ -104,6 +139,22 @@ class LayerDialog(tk.Toplevel):
                     layer.frame_ms = int(self.ms_var.get() or 0)
                 except ValueError:
                     layer.frame_ms = 0
+        self.app.layer_panel.refresh()
+        self.app.redraw()
+
+    def _ok(self):
+        # values were applied live; record the pre-edit snapshot for undo
+        # (skip if nothing actually changed)
+        if self._capture() != self._orig:
+            self.app.undo_stack.append(self._doc_snap)
+            if len(self.app.undo_stack) > 60:
+                self.app.undo_stack.pop(0)
+            self.app.redo_stack.clear()
+            self.app._dirty = True
+        self.destroy()
+
+    def _cancel(self):
+        self._restore()
         self.app.layer_panel.refresh()
         self.app.redraw()
         self.destroy()

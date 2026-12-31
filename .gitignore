@@ -179,3 +179,16 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+# Layerist project outputs
+/builds/
+
+# Android signing / local config (never commit keystores or keys)
+**/key.properties
+**/local.properties
+**/*.jks
+**/*.keystore
+
+# OS junk
+Thumbs.db
+Desktop.ini
+nul

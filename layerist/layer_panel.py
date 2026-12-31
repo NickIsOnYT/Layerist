@@ -1,7 +1,7 @@
 """Right-side layers panel."""
 
 import tkinter as tk
-from tkinter import ttk, simpledialog, filedialog
+from tkinter import ttk, filedialog
 
 from PIL import Image, ImageTk
 
@@ -61,7 +61,14 @@ class LayerPanel(tk.Frame):
         self.refresh()
 
     def _on_wheel(self, e):
-        self.canvas.yview_scroll(-1 * (e.delta // 120), "units")
+        # bind_all fires app-wide; only scroll when pointer is over us
+        c = self.canvas
+        if not c.winfo_viewable():
+            return
+        x0, y0 = c.winfo_rootx(), c.winfo_rooty()
+        if x0 <= e.x_root < x0 + c.winfo_width() and \
+                y0 <= e.y_root < y0 + c.winfo_height():
+            c.yview_scroll(-1 * (e.delta // 120), "units")
 
     # ------------------------------------------------------------------
     def refresh(self):
@@ -137,7 +144,10 @@ class LayerPanel(tk.Frame):
         img = layer.current_frame()
         if img is None:
             return None
-        key = (id(img), img.width, img.height)
+        # key on the layer object + frame + size: id(img) gets reused by
+        # the allocator after undo/transform and returns stale thumbs
+        key = (id(layer), getattr(layer, "frame_idx", 0) or 0,
+               img.width, img.height)
         if key in self._thumb_cache:
             return self._thumb_cache[key]
         t = img.copy()
@@ -148,6 +158,8 @@ class LayerPanel(tk.Frame):
         tile.alpha_composite(t, ((self.THUMB - t.width) // 2,
                                   (self.THUMB - t.height) // 2))
         photo = ImageTk.PhotoImage(tile)
+        if len(self._thumb_cache) > 200:
+            self._thumb_cache.clear()
         self._thumb_cache[key] = photo
         return photo
 
@@ -207,8 +219,9 @@ class LayerPanel(tk.Frame):
         self.app.transform_selected_layer()
 
     def _rename(self, layer):
-        new = simpledialog.askstring("Rename", "Name:", initialvalue=layer.name,
-                                     parent=self.app)
+        from .dialogs import AskDialog
+        new = AskDialog(self.app, "Rename", "Name:",
+                        initialvalue=layer.name).result
         if new:
             self.app.push_undo()
             layer.name = new

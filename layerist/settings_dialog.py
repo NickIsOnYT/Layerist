@@ -3,7 +3,8 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-from .dialogs import ask_color, color_to_hex, palette_of, enable_dark_titlebar
+from .dialogs import (AskDialog, ask_color, color_to_hex, palette_of,
+                      enable_dark_titlebar, app_icon_image)
 
 
 class SettingsDialog(tk.Toplevel):
@@ -33,6 +34,17 @@ class SettingsDialog(tk.Toplevel):
         pal = palette_of(parent)
         self.configure(bg=pal["bg"])
         enable_dark_titlebar(self, dark=pal.get("dark", True))
+
+        icon = app_icon_image(40)
+        if icon is not None:
+            self._icon = icon
+            hdr = tk.Frame(self, bg=pal["bg"])
+            hdr.pack(fill="x", padx=8, pady=(8, 0))
+            tk.Label(hdr, image=icon, bg=pal["bg"]).pack(side="left")
+            tk.Label(hdr, text="Layerist", bg=pal["bg"],
+                     fg=pal.get("text", "#e8e8e8"),
+                     font=("Segoe UI", 14, "bold")).pack(
+                side="left", padx=8)
 
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=6, pady=6)
@@ -104,7 +116,9 @@ class SettingsDialog(tk.Toplevel):
         ttk.Button(top, text="Save preset...",
                    command=self._save_preset).pack(side="left", padx=2)
 
-        canvas = tk.Canvas(tab, highlightthickness=0)
+        pal = palette_of(self)
+        canvas = tk.Canvas(tab, highlightthickness=0,
+                           bg=pal.get("panel", "#1f1f1f"))
         vsb = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
         inner = ttk.Frame(canvas)
         inner.bind("<Configure>", lambda e: canvas.configure(
@@ -143,8 +157,7 @@ class SettingsDialog(tk.Toplevel):
                 var.set(presets[name].get(action, ""))
 
     def _save_preset(self):
-        from tkinter import simpledialog
-        name = simpledialog.askstring("Preset name", "Name:", parent=self)
+        name = AskDialog(self, "Preset name", "Name:").result
         if not name:
             return
         presets = self.settings.data.setdefault("keybind_presets", {})
@@ -188,7 +201,16 @@ class SettingsDialog(tk.Toplevel):
         self.dl_var = tk.StringVar(value="\n".join(dl))
         ttk.Label(tab, text="Default layers (one path per line):").grid(
             row=3, column=0, columnspan=4, sticky="w", pady=(10, 2))
-        self.dl_text = tk.Text(tab, width=52, height=6)
+        pal0 = palette_of(self)
+        self.dl_text = tk.Text(tab, width=52, height=6,
+                               bg=pal0.get("panel", "#1f1f1f"),
+                               fg=pal0.get("text", "#e8e8e8"),
+                               insertbackground=pal0.get("text", "#e8e8e8"),
+                               selectbackground="#3a6ea5",
+                               relief="flat", borderwidth=1,
+                               highlightthickness=1,
+                               highlightbackground="#444",
+                               highlightcolor="#444")
         self.dl_text.grid(row=4, column=0, columnspan=4, sticky="w")
         self.dl_text.insert("1.0", "\n".join(dl))
 
@@ -196,7 +218,15 @@ class SettingsDialog(tk.Toplevel):
         ttk.Label(tab, text="Default folders (one per line, '/' nests):"
                   ).grid(row=5, column=0, columnspan=4, sticky="w",
                          pady=(10, 2))
-        self.df_text = tk.Text(tab, width=52, height=4)
+        self.df_text = tk.Text(tab, width=52, height=4,
+                               bg=pal0.get("panel", "#1f1f1f"),
+                               fg=pal0.get("text", "#e8e8e8"),
+                               insertbackground=pal0.get("text", "#e8e8e8"),
+                               selectbackground="#3a6ea5",
+                               relief="flat", borderwidth=1,
+                               highlightthickness=1,
+                               highlightbackground="#444",
+                               highlightcolor="#444")
         self.df_text.grid(row=6, column=0, columnspan=4, sticky="w")
         self.df_text.insert("1.0", "\n".join(df))
 
@@ -237,8 +267,7 @@ class SettingsDialog(tk.Toplevel):
         self.anim_preset_box.configure(values=list(presets.keys()))
 
     def _save_anim_preset(self):
-        from tkinter import simpledialog
-        name = simpledialog.askstring("Preset name", "Name:", parent=self)
+        name = AskDialog(self, "Preset name", "Name:").result
         if not name:
             return
         presets = self.settings.data.setdefault("anim_presets", {})

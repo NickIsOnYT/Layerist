@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, simpledialog
+from tkinter import ttk, filedialog, messagebox
 
 from PIL import Image, ImageTk, ImageDraw
 
@@ -19,7 +19,8 @@ from .layer_dialog import LayerDialog
 from .anim_dialog import AnimationDialog, SpriteSheetDialog
 from .settings_dialog import SettingsDialog
 from .export import ExportDialog
-from .dialogs import NewCanvasDialog, ask_color, color_to_hex
+from .dialogs import (AskDialog, NewCanvasDialog, ask_color,
+                      color_to_hex)
 
 ZOOMS = ["25%", "50%", "Fit", "100%", "200%", "400%"]
 
@@ -35,8 +36,15 @@ class LayeristApp(tk.Tk):
         self.redo_stack = []
         self._clipboard = None
         self.zoom = 1.0
+        self._off = (0.0, 0.0)  # canvas-px offset of doc origin (centering)
+        self._pan = None
+        self._snap_guides = (None, None)
+        self._composite = None
+        self._composite_key = None
+        self._dirty = False  # unsaved-changes flag for close warning
         self._drag = None
         self._transform = None
+        self._tf_mode = False
         self._play_after = None
         self.playing = False
         self.preview_window = None
@@ -55,8 +63,21 @@ class LayeristApp(tk.Tk):
         self.bind_keys()
         self.redraw()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(50, self._center_window)
         self.log.info("Layerist started (doc %dx%d, %d layers)",
                       self.doc.width, self.doc.height, len(self.doc.layers))
+
+    def _center_window(self):
+        if self.state() == "zoomed":
+            return
+        self.update_idletasks()
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w <= 1 or h <= 1:
+            w, h = 1280, 800
+        x = max(0, (self.winfo_screenwidth() - w) // 2)
+        y = max(0, (self.winfo_screenheight() - h) // 2)
+        self.geometry("+%d+%d" % (x, y))
 
     # ------------------------------------------------------------------
     # palette / theme
@@ -80,7 +101,8 @@ class LayeristApp(tk.Tk):
             style.configure(".", background=pal["panel"], foreground=pal["text"],
                             fieldbackground=pal["panel"])
             style.configure("TFrame", background=pal["panel"])
-            style.configure("TLabel", background=pal["bg"], foreground=pal["text"])
+            style.configure("TLabel", background=pal["panel"],
+                            foreground=pal["text"])
             style.configure("TButton", background=pal["panel"],
                             foreground=pal["text"], padding=(8, 3))
             style.map("TButton",
@@ -95,11 +117,11 @@ class LayeristApp(tk.Tk):
                       foreground=[("readonly", pal["text"])])
             style.configure("TSpinbox", fieldbackground=pal["panel"],
                             foreground=pal["text"], arrowcolor=pal["text"])
-            style.configure("TCheckbutton", background=pal["bg"],
+            style.configure("TCheckbutton", background=pal["panel"],
                             foreground=pal["text"])
             style.map("TCheckbutton",
                       background=[("active", pal["panel"])])
-            style.configure("TRadiobutton", background=pal["bg"],
+            style.configure("TRadiobutton", background=pal["panel"],
                             foreground=pal["text"])
             style.map("TRadiobutton",
                       background=[("active", pal["panel"])])
@@ -162,9 +184,31 @@ class LayeristApp(tk.Tk):
         self.option_add("*Spinbox.background", pal["panel"])
         self.option_add("*Spinbox.foreground", pal["text"])
         self.option_add("*Scale.background", pal["bg"])
+        # dropdown menus created before this pass need explicit colors
+        for m in (self.m_file, self.m_edit, self.m_add):
+            m.configure(background=pal["panel"], foreground=pal["text"],
+                        activebackground="#0af", activeforeground="#000",
+                        disabledforeground="#777", bd=0, relief="flat")
         self.layer_panel.set_palette(pal)
         self.folder_panel.set_palette(pal)
         self.canvas_widget.configure(bg=pal["canvas"])
+        # capture live pane widths before any forget/re-add so toggles
+        # and re-layouts don't revert to stale startup values
+        # (skip until panes are actually mapped — pre-layout widths are 1)
+        try:
+            if hasattr(self, "paned"):
+                pw = self.settings.data.setdefault("pane_widths", {})
+                if getattr(self, "_panel_added", False) and \
+                        self.folder_panel.winfo_ismapped():
+                    fw = self.folder_panel.winfo_width()
+                    if fw >= 140:
+                        pw["folder"] = fw
+                if self.layer_panel.winfo_ismapped():
+                    lw = self.layer_panel.winfo_width()
+                    if lw >= 160:
+                        pw["layers"] = lw
+        except Exception:
+            pass
         if not self.settings.data.get("left_panel", True):
             if self._panel_added:
                 self.paned.forget(self.folder_panel)
@@ -172,9 +216,24 @@ class LayeristApp(tk.Tk):
         elif not self._panel_added:
             pw = self.settings.data.get("pane_widths", {})
             self.paned.add(self.folder_panel, minsize=140,
-                           width=pw.get("folder", 190),
+                           width=max(140, pw.get("folder", 190)),
                            before=self.center_frame, stretch="never")
             self._panel_added = True
+        # keep the toolbar Folders button in sync with the panel setting
+        show_f = self.settings.data.get("left_panel", True)
+        if show_f and not self.folder_btn.winfo_ismapped():
+            self.folder_btn.pack(side="left", padx=(0, 8),
+                                 before=self._zoom_lbl)
+        elif not show_f and self.folder_btn.winfo_ismapped():
+            self.folder_btn.pack_forget()
+        # restore persisted transform mode
+        tf = bool(self.settings.data.get("transform_mode", False))
+        if tf != self._tf_mode:
+            self._set_tf_mode(tf)
+            if tf:
+                self.status_lbl.configure(
+                    text="Transform mode: click a layer for handles — "
+                         "Enter=done, Esc=exit")
         self.bind_keys()
         self.redraw()
 
@@ -204,6 +263,7 @@ class LayeristApp(tk.Tk):
                            command=self.canvas_size_dialog)
         m_edit.add_command(label="Free Transform (Ctrl+T)",
                            command=self.toggle_free_transform)
+        self._tf_idx = m_edit.index("end")
         m_edit.add_command(label="Transform Layer...",
                            command=self.transform_selected_layer)
         m_edit.add_command(label="Scaling Mode...", command=self.scaling_dialog)
@@ -232,7 +292,35 @@ class LayeristApp(tk.Tk):
         body = tk.Frame(self, bg=pal["bg"])
         body.pack(fill="both", expand=True)
 
-        # resizable 3-pane layout (drag the sashes to resize panels)
+        # toolbar spans the full window width so panel toggles never
+        # shift the toolbar items
+        tb = tk.Frame(body, bg=pal["panel"], height=34)
+        tb.pack(fill="x", side="top")
+        tb.pack_propagate(False)
+        for label, menu in (("File", self.m_file), ("Edit", self.m_edit),
+                            ("Add", self.m_add)):
+            # command= fires on ButtonRelease so the button doesn't stick
+            b = ttk.Button(tb, text=label, width=7)
+            b.configure(command=lambda m=menu, w=b: self._post_menu(m, w))
+            b.pack(side="left", padx=2)
+        self.folder_btn = ttk.Button(tb, text="Folders",
+                                     command=self.toggle_folder_panel)
+        self.folder_btn.pack(side="left", padx=(0, 8))
+        self._zoom_lbl = ttk.Label(tb, text="Zoom:")
+        self._zoom_lbl.pack(side="left", padx=(12, 2))
+        self.zoom_box = ttk.Combobox(tb, textvariable=self.zoom_var, width=6,
+                                     values=ZOOMS, state="readonly")
+        self.zoom_box.pack(side="left")
+        self.zoom_box.bind("<<ComboboxSelected>>", self._zoom_changed)
+        self.play_btn = ttk.Button(tb, text="Play", command=self.toggle_play)
+        self.play_btn.pack(side="left", padx=10)
+        self.transform_btn = ttk.Button(tb, text="Transform",
+                                        command=self.toggle_free_transform)
+        self.transform_btn.pack(side="left", padx=2)
+        self.status_lbl = ttk.Label(tb, text="")
+        self.status_lbl.pack(side="right", padx=8)
+
+        # resizable 3-pane layout below the toolbar
         self.paned = tk.PanedWindow(body, orient="horizontal", bg=pal["bg"],
                                     sashwidth=5, bd=0, opaqueresize=True)
         self.paned.pack(fill="both", expand=True)
@@ -243,36 +331,15 @@ class LayeristApp(tk.Tk):
 
         pw = self.settings.data.get("pane_widths", {})
         self.paned.add(self.folder_panel, minsize=140,
-                       width=pw.get("folder", 190), stretch="never")
+                       width=max(140, pw.get("folder", 190)),
+                       stretch="never")
         self.paned.add(self.center_frame, minsize=320, stretch="always")
         self.paned.add(self.layer_panel, minsize=160,
-                       width=pw.get("layers", 250), stretch="never")
+                       width=max(160, pw.get("layers", 250)),
+                       stretch="never")
         self._panel_added = True
 
         center = self.center_frame
-
-        tb = tk.Frame(center, bg=pal["panel"], height=34)
-        tb.pack(fill="x")
-        tb.pack_propagate(False)
-        ttk.Label(tb, text="Layerist").pack(side="left", padx=8)
-        for label, menu in (("File", self.m_file), ("Edit", self.m_edit),
-                            ("Add", self.m_add)):
-            b = ttk.Button(tb, text=label, width=7)
-            b.pack(side="left", padx=2)
-            b.bind("<Button-1>",
-                   lambda e, m=menu, w=b: self._post_menu(m, w))
-        self.folder_btn = ttk.Button(tb, text="Folders",
-                                     command=self.toggle_folder_panel)
-        self.folder_btn.pack(side="left", padx=(0, 8))
-        ttk.Label(tb, text="Zoom:").pack(side="left", padx=(12, 2))
-        self.zoom_box = ttk.Combobox(tb, textvariable=self.zoom_var, width=6,
-                                     values=ZOOMS, state="readonly")
-        self.zoom_box.pack(side="left")
-        self.zoom_box.bind("<<ComboboxSelected>>", self._zoom_changed)
-        self.play_btn = ttk.Button(tb, text="Play", command=self.toggle_play)
-        self.play_btn.pack(side="left", padx=10)
-        self.status_lbl = ttk.Label(tb, text="")
-        self.status_lbl.pack(side="right", padx=8)
 
         # canvas area with scrollbars
         self.canvas_frame = tk.Frame(center, bg=pal["canvas"])
@@ -280,14 +347,17 @@ class LayeristApp(tk.Tk):
         self.canvas_widget = tk.Canvas(self.canvas_frame, bg=pal["canvas"],
                                        highlightthickness=0)
         self.hsb = ttk.Scrollbar(self.canvas_frame, orient="horizontal",
-                                 command=self.canvas_widget.xview)
+                                 command=self._x_scroll)
         self.vsb = ttk.Scrollbar(self.canvas_frame, orient="vertical",
-                                 command=self.canvas_widget.yview)
+                                 command=self._y_scroll)
         self.canvas_widget.configure(xscrollcommand=self.hsb.set,
                                      yscrollcommand=self.vsb.set)
         self.canvas_widget.grid(row=0, column=0, sticky="nsew")
         self.hsb.grid(row=1, column=0, sticky="ew")
         self.vsb.grid(row=0, column=1, sticky="ns")
+        self._last_view = None
+        self._img_rect = None
+        self.after(50, self._watch_view)
         self.canvas_frame.rowconfigure(0, weight=1)
         self.canvas_frame.columnconfigure(0, weight=1)
 
@@ -298,11 +368,16 @@ class LayeristApp(tk.Tk):
         self.canvas_widget.bind("<MouseWheel>", self.on_wheel)
         self.canvas_widget.bind("<Button-4>", self.on_wheel)
         self.canvas_widget.bind("<Button-5>", self.on_wheel)
+        # middle-mouse drag pans the canvas
+        self.canvas_widget.bind("<ButtonPress-2>", self.on_pan_press)
+        self.canvas_widget.bind("<B2-Motion>", self.on_pan_drag)
+        self.canvas_widget.bind("<ButtonRelease-2>", self.on_pan_release)
 
     # ------------------------------------------------------------------
     # undo
     # ------------------------------------------------------------------
     def push_undo(self):
+        self._dirty = True
         self.undo_stack.append(self.doc.snapshot())
         if len(self.undo_stack) > 60:
             self.undo_stack.pop(0)
@@ -335,8 +410,18 @@ class LayeristApp(tk.Tk):
     # document ops used by panels / dialogs
     # ------------------------------------------------------------------
     def select_layer(self, layer):
-        if self._transform is not None and layer is not self._transform["layer"]:
-            self.cancel_transform()
+        t = self._transform
+        if t is not None and layer is not t["layer"]:
+            if self._tf_mode:
+                self.commit_transform()
+            else:
+                self.cancel_transform()
+        if self._tf_mode and layer is not None and not layer.is_folder:
+            t2 = self._transform
+            if (t2 is None or t2["layer"] is not layer) and \
+                    not layer.locked and layer.current_frame() is not None:
+                self._start_transform(layer)
+                return
         self.selected_layer = layer
         self.layer_panel.set_selection()
         self.redraw()
@@ -375,10 +460,13 @@ class LayeristApp(tk.Tk):
             self.add_image_layer(p)
 
     def add_folder_layer(self):
+        dlg = AskDialog(self, "Folder", "Folder name:",
+                        initialvalue="Folder")
+        name = dlg.result
+        if name is None:
+            return
         self.push_undo()
-        name = simpledialog.askstring("Folder", "Folder name:",
-                                      initialvalue="Folder", parent=self)
-        layer = Layer(name=name or "Folder", kind="folder")
+        layer = Layer(name=name.strip() or "Folder", kind="folder")
         self.doc.layers.append(layer)
         self.selected_layer = layer
         self.layer_panel.refresh()
@@ -422,15 +510,17 @@ class LayeristApp(tk.Tk):
 
     def transform_selected_layer(self):
         layer = self.selected_layer
-        if layer is None:
-            messagebox.showinfo("Transform", "Select a layer first.",
-                                parent=self)
+        if layer is not None and not layer.is_folder:
+            TransformDialog(self, layer, self)
             return
-        if layer.is_folder:
-            messagebox.showinfo("Transform", "Folders can't be transformed.",
-                                parent=self)
-            return
-        TransformDialog(self, layer, self)
+        # nothing transformable selected: arm free-transform mode so the
+        # user can click a layer on the canvas instead of erroring out
+        if not self._tf_mode:
+            self.toggle_free_transform()
+        else:
+            self.status_lbl.configure(
+                text="Transform mode: click a layer for handles — "
+                     "Enter=done, Esc=exit")
 
     def copy_layer(self, layer):
         self._clipboard = layer.clone(deep_images=True)
@@ -538,6 +628,7 @@ class LayeristApp(tk.Tk):
         self.selected_layer = None
         self.undo_stack.clear()
         self.redo_stack.clear()
+        self._dirty = False
         self.layer_panel.refresh()
         self.redraw()
         self.log.info("Opened project %s", path)
@@ -548,6 +639,7 @@ class LayeristApp(tk.Tk):
             return
         try:
             save_project(self.doc, self.doc.path)
+            self._dirty = False
             self.status_lbl.configure(text=f"Saved {self.doc.path}")
             self.log.info("Saved project %s", self.doc.path)
         except Exception as exc:
@@ -578,14 +670,14 @@ class LayeristApp(tk.Tk):
             self.redraw()
 
     def canvas_size_dialog(self):
-        w = simpledialog.askinteger("Width", "Canvas width:",
-                                    initialvalue=self.doc.width,
-                                    parent=self, minvalue=1)
+        w = AskDialog(self, "Width", "Canvas width:",
+                      initialvalue=self.doc.width, numeric=True,
+                      minvalue=1).result
         if w is None:
             return
-        h = simpledialog.askinteger("Height", "Canvas height:",
-                                    initialvalue=self.doc.height,
-                                    parent=self, minvalue=1)
+        h = AskDialog(self, "Height", "Canvas height:",
+                      initialvalue=self.doc.height, numeric=True,
+                      minvalue=1).result
         if h is None:
             return
         self.push_undo()
@@ -593,9 +685,8 @@ class LayeristApp(tk.Tk):
         self.redraw()
 
     def scaling_dialog(self):
-        mode = simpledialog.askstring(
-            "Scaling mode",
-            "Interpolation: 'nearest' or 'bilinear'", parent=self)
+        mode = AskDialog(self, "Scaling mode",
+                         "Interpolation: 'nearest' or 'bilinear'").result
         if mode:
             self.doc_scale_mode = mode.strip().lower()
             self.redraw()
@@ -637,20 +728,127 @@ class LayeristApp(tk.Tk):
             return 1.0
         return min(w / self.doc.width, h / self.doc.height, 8.0)
 
+    def _watch_view(self):
+        """The canvas bitmap only covers the visible region, so any scroll
+        requires a re-crop. Poll the view fractions and redraw on change."""
+        try:
+            v = (self.canvas_widget.xview(), self.canvas_widget.yview())
+        except Exception:
+            v = None
+        if v != self._last_view:
+            self._last_view = v
+            self._maybe_recrop()
+        self.after(50, self._watch_view)
+
+    def _x_scroll(self, *args):
+        r = self.canvas_widget.xview(*args)
+        self._maybe_recrop()
+        return r
+
+    def _y_scroll(self, *args):
+        r = self.canvas_widget.yview(*args)
+        self._maybe_recrop()
+        return r
+
+    def _maybe_recrop(self):
+        """The canvas bitmap only covers the visible region plus margin.
+        Tk scrolls it natively, so only re-rasterize when the viewport
+        would move outside the covered area."""
+        r = self._img_rect
+        cw = self.canvas_widget
+        if r is None or not cw.winfo_ismapped():
+            return
+        w = max(1, cw.winfo_width())
+        h = max(1, cw.winfo_height())
+        try:
+            x0, y0 = cw.canvasx(0), cw.canvasy(0)
+            x1, y1 = cw.canvasx(w), cw.canvasy(h)
+        except Exception:
+            return
+        if x0 < r[0] - 4 or y0 < r[1] - 4 or \
+                x1 > r[2] + 4 or y1 > r[3] + 4:
+            self.redraw()
+
+    def _content_key(self):
+        """Fingerprint of everything that affects the composite, so we can
+        cache the doc-resolution render between redraws."""
+        doc = self.doc
+        bg = doc.bg
+        bgk = tuple(bg) if isinstance(bg, (list, tuple)) else bg
+        key = [doc.width, doc.height, bgk]
+        for l in doc.iter_layers():
+            try:
+                img = l.current_frame()
+            except Exception:
+                img = None
+            key.append((l.x, l.y, l.opacity, l.visible, l.preview,
+                        l.blend, getattr(l, "frame_idx", 0) or 0,
+                        id(img),
+                        tuple(sorted(l.channels.items()))))
+        return tuple(key)
+
     def redraw(self):
         if self.zoom_var.get() == "Fit":
             self.zoom = self._fit_zoom()
         self.canvas_widget.delete("all")
-        img = self.render_frame()
+        key = self._content_key()
+        if key != self._composite_key:
+            self._composite = self.render_frame()
+            self._composite_key = key
+        full = self._composite
+        z = self.zoom
+        dw = max(1, int(full.width * z))
+        dh = max(1, int(full.height * z))
         mode = getattr(self, "doc_scale_mode", "nearest")
         resample = Image.NEAREST if mode != "bilinear" else Image.BILINEAR
-        dw = max(1, int(img.width * self.zoom))
-        dh = max(1, int(img.height * self.zoom))
-        if dw != img.width or dh != img.height:
-            img = img.resize((dw, dh), resample)
-        self._photo = ImageTk.PhotoImage(img)
-        self.canvas_widget.create_image(0, 0, image=self._photo, anchor="nw")
-        self.canvas_widget.configure(scrollregion=(0, 0, dw, dh))
+        cw = self.canvas_widget
+        w = max(1, cw.winfo_width())
+        h = max(1, cw.winfo_height())
+        # center the content when it fits; scrollregion always covers
+        # at least the viewport so scrollbars don't glitch
+        srw, srh = max(dw, w), max(dh, h)
+        self._off = ((srw - dw) / 2.0, (srh - dh) / 2.0)
+        ox, oy = self._off
+        # only rasterize the visible doc region (+margin) so the bitmap
+        # stays ~screen-sized even at extreme zoom
+        try:
+            vx0, vy0 = cw.canvasx(0), cw.canvasy(0)
+            vx1, vy1 = cw.canvasx(w), cw.canvasy(h)
+        except Exception:
+            vx0, vy0, vx1, vy1 = 0, 0, dw, dh
+        dx0 = (vx0 - ox) / z
+        dy0 = (vy0 - oy) / z
+        dx1 = (vx1 - ox) / z
+        dy1 = (vy1 - oy) / z
+        mx = max(48.0, dx1 - dx0)
+        my = max(48.0, dy1 - dy0)
+        cx0 = max(0, int(dx0 - mx))
+        cy0 = max(0, int(dy0 - my))
+        cx1 = min(full.width, int(dx1 + mx) + 1)
+        cy1 = min(full.height, int(dy1 + my) + 1)
+        cx1 = max(cx0 + 1, cx1)
+        cy1 = max(cy0 + 1, cy1)
+        crop = full.crop((cx0, cy0, cx1, cy1))
+        out_w = max(1, int(round((cx1 - cx0) * z)))
+        out_h = max(1, int(round((cy1 - cy0) * z)))
+        if out_w != crop.width or out_h != crop.height:
+            crop = crop.resize((out_w, out_h), resample)
+        self._photo = ImageTk.PhotoImage(crop)
+        bx, by = cx0 * z + ox, cy0 * z + oy
+        self.canvas_widget.create_image(bx, by, image=self._photo,
+                                        anchor="nw")
+        self._img_rect = (bx, by, bx + out_w, by + out_h)
+        self.canvas_widget.configure(scrollregion=(0, 0, srw, srh))
+        # snap guides (Photoshop-style magenta lines)
+        gx, gy = getattr(self, "_snap_guides", (None, None))
+        if gx is not None:
+            x = gx * self.zoom + ox
+            self.canvas_widget.create_line(
+                x, 0, x, srh, fill="#f0f", width=1)
+        if gy is not None:
+            y = gy * self.zoom + oy
+            self.canvas_widget.create_line(
+                0, y, srw, y, fill="#f0f", width=1)
         self._draw_transform_overlay()
         self.canvas_widget.update_idletasks()
         self.status_lbl.configure(text=self._status_text())
@@ -679,23 +877,46 @@ class LayeristApp(tk.Tk):
     ROT_R = 10        # px radius of rotate handle hit area
     ROT_OFF = 26      # px above box for rotate handle
 
+    def _set_tf_mode(self, on):
+        self._tf_mode = on
+        self.settings.data["transform_mode"] = on
+        try:
+            self.settings.save()
+        except Exception:
+            pass
+        btn = getattr(self, "transform_btn", None)
+        if btn is not None:
+            btn.configure(text="✓ Transform" if on else "Transform")
+        idx = getattr(self, "_tf_idx", None)
+        if idx is not None:
+            # menu checkmarks render in a fixed dark color on Windows,
+            # so use a text check mark instead of a checkbutton item
+            self.m_edit.entryconfig(
+                idx, label=("✓ " if on else "") +
+                "Free Transform (Ctrl+T)")
+
     def toggle_free_transform(self):
-        if self._transform is not None:
-            self.commit_transform()
+        """Toggle transform mode. While armed, clicking a layer shows the
+        transform handles on it; Enter commits, Esc exits the mode."""
+        if self._tf_mode:
+            if self._transform is not None:
+                self.commit_transform()
+            self._set_tf_mode(False)
+            self.status_lbl.configure(text=self._status_text())
+            self.redraw()
             return
+        self._set_tf_mode(True)
         layer = self.selected_layer
-        if layer is None or layer.is_folder:
-            messagebox.showinfo("Free Transform",
-                                "Select an image or animation layer.",
-                                parent=self)
-            return
-        if layer.locked:
-            messagebox.showinfo("Free Transform", "Layer is locked.",
-                                parent=self)
-            return
-        if layer.current_frame() is None:
-            return
-        self.push_undo()
+        if layer is not None and not layer.is_folder and not layer.locked \
+                and layer.current_frame() is not None:
+            self._start_transform(layer)
+        else:
+            self.status_lbl.configure(
+                text="Transform mode: click a layer for handles — "
+                     "Enter=done, Esc=exit")
+            self.redraw()
+
+    def _start_transform(self, layer):
         img = layer.current_frame()
         self._transform = {
             "layer": layer,
@@ -703,14 +924,16 @@ class LayeristApp(tk.Tk):
             "orig_x": layer.x, "orig_y": layer.y,
             "orig_cx": layer.x + img.width / 2,
             "orig_cy": layer.y + img.height / 2,
-            "mode": None, "move": (0.0, 0.0),
+            "mode": None, "move": (0.0, 0.0), "pushed": False,
             "start": None, "anchor": None, "base": None,
             "params": {"sx": 1.0, "sy": 1.0, "angle": 0.0,
                        "fh": False, "fv": False},
         }
+        self.selected_layer = layer
+        self.layer_panel.refresh()
         self.status_lbl.configure(
             text="Free transform: drag handles to scale/rotate, "
-                 "Enter=commit, Esc=cancel")
+                 "Enter=commit, Esc=exit")
         self.redraw()
 
     def commit_transform(self):
@@ -788,9 +1011,13 @@ class LayeristApp(tk.Tk):
             return "move"
         return None
 
+    def _view_point(self, event):
+        """Event position in view coords (doc*zoom, origin at doc 0,0)."""
+        return (self.canvas_widget.canvasx(event.x) - self._off[0],
+                self.canvas_widget.canvasy(event.y) - self._off[1])
+
     def _transform_press(self, event):
-        vx = self.canvas_widget.canvasx(event.x)
-        vy = self.canvas_widget.canvasy(event.y)
+        vx, vy = self._view_point(event)
         hit = self._transform_hit(vx, vy)
         t = self._transform
         if hit is None:
@@ -821,16 +1048,34 @@ class LayeristApp(tk.Tk):
         t = self._transform
         if t is None or t["mode"] is None or t["start"] is None:
             return
-        vx = self.canvas_widget.canvasx(event.x)
-        vy = self.canvas_widget.canvasy(event.y)
+        if not t.get("pushed"):
+            self.push_undo()
+            t["pushed"] = True
+        vx, vy = self._view_point(event)
         sx0, sy0 = t["start"]
         p = t["params"]
         base = t["base"]
+        if t["mode"] != "move":
+            self._snap_guides = (None, None)
 
         if t["mode"] == "move":
             mb = t.get("move_base", (0.0, 0.0))
-            t["move"] = (mb[0] + (vx - sx0) / self.zoom,
-                         mb[1] + (vy - sy0) / self.zoom)
+            mx = mb[0] + (vx - sx0) / self.zoom
+            my = mb[1] + (vy - sy0) / self.zoom
+            layer = t["layer"]
+            img = layer.current_frame()
+            if img is not None and self.settings.data.get("snapping", True):
+                # prospective layer pos matches _apply_transform_preview
+                px = int(round(t["orig_cx"] - img.width / 2)) + mx
+                py = int(round(t["orig_cy"] - img.height / 2)) + my
+                nx, ny, gx, gy = self._snap_geom(
+                    img.width, img.height, px, py, layer)
+                self._snap_guides = (gx, gy)
+                mx += nx - px
+                my += ny - py
+            else:
+                self._snap_guides = (None, None)
+            t["move"] = (mx, my)
         elif t["mode"] == "rotate":
             # angle around box center, view coords
             box = self._tbox()
@@ -842,43 +1087,40 @@ class LayeristApp(tk.Tk):
             a1 = math.atan2(vy - cy, vx - cx)
             p["angle"] = base["angle"] + (a1 - a0) * 180.0 / math.pi
         elif t["mode"] == "scale":
+            import math
             ax, ay = t["anchor"]
             h = t["handle"]
             corner = h in ("tl", "tr", "bl", "br")
             uniform = corner and not (event.state & 0x1)  # Shift = free
-            edge = h in ("l", "r", "t", "b")
-
-            def ratio(mx, my, hx, hy):
-                dx, dy = hx - ax, hy - ay
-                if abs(dx) < 1e-6 or abs(dy) < 1e-6:
-                    return None
-                rx = (mx - ax) / dx
-                ry = (my - ay) / dy
-                return rx, ry
 
             pts = self._handles()
             hx, hy = pts[h]
-            r = ratio(vx, vy, hx, hy)
-            if r is None:
-                return
-            rx, ry = r
+            dx, dy = hx - ax, hy - ay
+            # per-axis ratios; edge handles have one degenerate axis
+            rx = (vx - ax) / dx if abs(dx) > 1e-6 else None
+            ry = (vy - ay) / dy if abs(dy) > 1e-6 else None
             if corner and uniform:
                 # distance-based uniform scale
-                import math
-                d0 = math.hypot(hx - ax, hy - ay)
+                d0 = math.hypot(dx, dy)
                 d1 = math.hypot(vx - ax, vy - ay)
                 s = d1 / d0 if d0 > 1e-6 else 1.0
                 p["sx"] = base["sx"] * s
                 p["sy"] = base["sy"] * s
                 p["fh"] = p["fv"] = False
             elif corner:
+                if rx is None or ry is None:
+                    return
                 p["sx"] = base["sx"] * rx
                 p["sy"] = base["sy"] * ry
                 p["fh"], p["fv"] = rx < 0, ry < 0
             elif h in ("l", "r"):
+                if rx is None:
+                    return
                 p["sx"] = base["sx"] * rx
                 p["fh"] = rx < 0
             else:  # t / b
+                if ry is None:
+                    return
                 p["sy"] = base["sy"] * ry
                 p["fv"] = ry < 0
         self._apply_transform_preview()
@@ -911,17 +1153,20 @@ class LayeristApp(tk.Tk):
             return
         box = self._tbox()
         z = self.zoom
-        x0, y0, x1, y1 = box[0] * z, box[1] * z, box[2] * z, box[3] * z
+        ox, oy = self._off
+        x0, y0 = box[0] * z + ox, box[1] * z + oy
+        x1, y1 = box[2] * z + ox, box[3] * z + oy
         c.create_rectangle(x0, y0, x1, y1, outline="#0af", width=1)
         # rotate stem + handle
-        rx, ry = pts["rot"]
-        tx, ty = pts["t"]
+        rx, ry = pts["rot"][0] + ox, pts["rot"][1] + oy
+        tx, ty = pts["t"][0] + ox, pts["t"][1] + oy
         c.create_line(tx, ty, rx, ry, fill="#0af")
         c.create_oval(rx - self.ROT_R, ry - self.ROT_R,
                       rx + self.ROT_R, ry + self.ROT_R,
                       outline="#0af", fill="#0af")
         for name in ("tl", "tr", "bl", "br", "t", "b", "l", "r"):
             hx, hy = pts[name]
+            hx, hy = hx + ox, hy + oy
             c.create_rectangle(hx - self.HANDLE, hy - self.HANDLE,
                                hx + self.HANDLE, hy + self.HANDLE,
                                fill="#0af", outline="white")
@@ -931,8 +1176,7 @@ class LayeristApp(tk.Tk):
     # ------------------------------------------------------------------
     def _canvas_point(self, event):
         """Canvas coords -> document coords."""
-        cx = self.canvas_widget.canvasx(event.x)
-        cy = self.canvas_widget.canvasy(event.y)
+        cx, cy = self._view_point(event)
         return cx / self.zoom, cy / self.zoom
 
     def _hit_layer(self, dx, dy):
@@ -950,7 +1194,30 @@ class LayeristApp(tk.Tk):
 
     def on_canvas_press(self, event):
         if self._transform is not None:
-            self._transform_press(event)
+            vx, vy = self._view_point(event)
+            if self._transform_hit(vx, vy) is not None:
+                self._transform_press(event)
+                return
+            # clicked outside the transform box: finish this layer's
+            # transform, then (in transform mode) fall through to pick
+            # a new target or just deselect
+            self.commit_transform()
+            if not self._tf_mode:
+                return
+        if self._tf_mode:
+            dx, dy = self._canvas_point(event)
+            hit = self._hit_layer(dx, dy)
+            if hit is not None and not hit.is_folder:
+                if hit.locked or hit.current_frame() is None:
+                    self.selected_layer = hit
+                    self.layer_panel.refresh()
+                    self.redraw()
+                else:
+                    self._start_transform(hit)
+            else:
+                self.selected_layer = None
+                self.layer_panel.refresh()
+                self.redraw()
             return
         dx, dy = self._canvas_point(event)
         hit = self._hit_layer(dx, dy)
@@ -980,7 +1247,10 @@ class LayeristApp(tk.Tk):
         if step != 1:
             nx, ny = round(nx / step) * step, round(ny / step) * step
         if self.settings.data.get("snapping", True):
-            nx, ny = self._snap(layer, nx, ny)
+            nx, ny, gx, gy = self._snap(layer, nx, ny)
+            self._snap_guides = (gx, gy)
+        else:
+            self._snap_guides = (None, None)
         layer.x, layer.y = int(nx), int(ny)
         self._drag["moved"] = True
         self.redraw()
@@ -989,16 +1259,20 @@ class LayeristApp(tk.Tk):
         return (event.state & 0x1) != 0
 
     def _snap(self, layer, nx, ny):
-        thr = self.settings.data.get("snap_threshold", 6) / self.zoom
         img = layer.current_frame()
         if img is None:
-            return nx, ny
-        w, h = img.width, img.height
+            return nx, ny, None, None
+        return self._snap_geom(img.width, img.height, nx, ny, layer)
+
+    def _snap_geom(self, w, h, nx, ny, skip):
+        """Snap rect (w,h) at (nx,ny) to doc edges/center/other layers.
+        Returns (nx, ny, guide_x, guide_y)."""
+        thr = self.settings.data.get("snap_threshold", 6) / self.zoom
         # candidate x positions for layer left/center/right
         xs = [nx, nx + w / 2, nx + w]
         targets_x = [0, self.doc.width / 2, self.doc.width]
         for other in self.doc.iter_drawables():
-            if other is layer or not other.visible or other.current_frame() is None:
+            if other is skip or not other.visible or other.current_frame() is None:
                 continue
             oi = other.current_frame()
             targets_x += [other.x, other.x + oi.width / 2,
@@ -1008,13 +1282,15 @@ class LayeristApp(tk.Tk):
             for t in targets_x:
                 d = abs(cand - t)
                 if d <= thr and (best is None or d < best[0]):
-                    best = (d, t - (cand - nx))
+                    best = (d, t - (cand - nx), t)
+        gx = None
         if best:
             nx = best[1]
+            gx = best[2]
         ys = [ny, ny + h / 2, ny + h]
         targets_y = [0, self.doc.height / 2, self.doc.height]
         for other in self.doc.iter_drawables():
-            if other is layer or not other.visible or other.current_frame() is None:
+            if other is skip or not other.visible or other.current_frame() is None:
                 continue
             oi = other.current_frame()
             targets_y += [other.y, other.y + oi.height / 2,
@@ -1024,10 +1300,12 @@ class LayeristApp(tk.Tk):
             for t in targets_y:
                 d = abs(cand - t)
                 if d <= thr and (best is None or d < best[0]):
-                    best = (d, t - (cand - ny))
+                    best = (d, t - (cand - ny), t)
+        gy = None
         if best:
             ny = best[1]
-        return nx, ny
+            gy = best[2]
+        return nx, ny, gx, gy
 
     def on_canvas_release(self, event):
         if self._transform is not None:
@@ -1036,23 +1314,95 @@ class LayeristApp(tk.Tk):
             t["start"] = None
             t["handle"] = None
             self.canvas_widget.configure(cursor="")
+            if self._snap_guides != (None, None):
+                self._snap_guides = (None, None)
+                self.redraw()
             return
         self._drag = None
+        self._snap_guides = (None, None)
+        self.redraw()
 
     def on_wheel(self, event):
-        # Ctrl+wheel zooms; plain wheel scrolls
-        if getattr(event, "state", 0) & 0x4:
-            direction = 1 if (getattr(event, "delta", 0) > 0 or
-                              getattr(event, "num", 0) == 4) else -1
-            idx = ZOOMS.index(self.zoom_var.get()) \
-                if self.zoom_var.get() in ZOOMS else 2
-            idx = max(0, min(len(ZOOMS) - 1, idx + direction))
-            self.zoom_var.set(ZOOMS[idx])
-            self._zoom_changed()
+        # scroll wheel zooms about the cursor
+        if hasattr(event, "delta"):
+            steps = event.delta / 120.0
         else:
-            steps = -1 * (event.delta // 120) if hasattr(event, "delta") \
-                else (1 if event.num == 4 else -1)
-            self.canvas_widget.yview_scroll(steps, "units")
+            steps = 1 if event.num == 4 else -1
+        if steps == 0:
+            return
+        cw = self.canvas_widget
+        old = self._fit_zoom() if self.zoom_var.get() == "Fit" else self.zoom
+        new = max(0.02, min(16.0, old * (1.15 ** steps)))
+        w = max(1, cw.winfo_width())
+        h = max(1, cw.winfo_height())
+        # doc point under the cursor (view coords -> doc coords)
+        vx, vy = self._view_point(event)
+        dx, dy = vx / old, vy / old
+        # canvas-space position of that point after zooming
+        dw = self.doc.width * new
+        dh = self.doc.height * new
+        srw, srh = max(dw, w), max(dh, h)
+        nox, noy = (srw - dw) / 2.0, (srh - dh) / 2.0
+        px = dx * new + nox
+        py = dy * new + noy
+        # scroll offsets that keep the point under the cursor
+        left = px - event.x
+        top = py - event.y
+        # Tk canvas xview fraction f puts the left edge at f*scrollregion_w
+        fx = max(0.0, min((srw - w) / srw, left / srw)) if srw > w else 0.0
+        fy = max(0.0, min((srh - h) / srh, top / srh)) if srh > h else 0.0
+        self.zoom = new
+        self.zoom_var.set(f"{new * 100:.0f}%")
+        self.redraw()
+        cw.xview_moveto(fx)
+        cw.yview_moveto(fy)
+
+    # ------------------------------------------------------------------
+    # middle-mouse pan
+    # ------------------------------------------------------------------
+    def _scroll_info(self):
+        cw = self.canvas_widget
+        try:
+            parts = cw.cget("scrollregion").split()
+            srw, srh = float(parts[2]), float(parts[3])
+        except Exception:
+            srw = srh = 0.0
+        return srw, srh, max(1, cw.winfo_width()), max(1, cw.winfo_height())
+
+    def on_pan_press(self, event):
+        cw = self.canvas_widget
+        srw, srh, _, _ = self._scroll_info()
+        self._pan = {"x": event.x, "y": event.y,
+                     "fx": cw.xview()[0], "fy": cw.yview()[0],
+                     "sx": srw, "sy": srh}
+        cw.configure(cursor="fleur")
+
+    def on_pan_drag(self, event):
+        p = getattr(self, "_pan", None)
+        if p is None:
+            return
+        cw = self.canvas_widget
+        dx = event.x - p["x"]
+        dy = event.y - p["y"]
+        # Tk canvas: left/top edge = fraction * scrollregion size
+        fx = p["fx"] - dx / p["sx"] if p["sx"] > 0 else p["fx"]
+        fy = p["fy"] - dy / p["sy"] if p["sy"] > 0 else p["fy"]
+        _, _, w, h = self._scroll_info()
+        if p["sx"] > w:
+            fx = max(0.0, min((p["sx"] - w) / p["sx"], fx))
+        else:
+            fx = 0.0
+        if p["sy"] > h:
+            fy = max(0.0, min((p["sy"] - h) / p["sy"], fy))
+        else:
+            fy = 0.0
+        cw.xview_moveto(fx)
+        cw.yview_moveto(fy)
+        self._maybe_recrop()
+
+    def on_pan_release(self, event):
+        self._pan = None
+        self.canvas_widget.configure(cursor="")
 
     # ------------------------------------------------------------------
     # keyboard
@@ -1112,14 +1462,22 @@ class LayeristApp(tk.Tk):
         }.get(action)
 
     def _on_escape(self):
-        if self._transform is not None:
-            self.cancel_transform()
+        if self._transform is not None or self._tf_mode:
+            if self._transform is not None:
+                self.cancel_transform()
+            self._set_tf_mode(False)
+            self.status_lbl.configure(text=self._status_text())
+            self.redraw()
         else:
             self.stop_play()
 
     def _on_enter(self):
-        if self._transform is not None:
-            self.commit_transform()
+        if self._transform is not None or self._tf_mode:
+            if self._transform is not None:
+                self.commit_transform()
+            self._set_tf_mode(False)
+            self.status_lbl.configure(text=self._status_text())
+            self.redraw()
 
     def _run_action(self, action):
         cmd = self._key_command(action)
@@ -1194,6 +1552,8 @@ class LayeristApp(tk.Tk):
         lbl = tk.Label(win, image=photo, bg=pal["bg"])
         lbl.image = photo
         lbl.pack(padx=8, pady=8)
+        from .dialogs import show_centered
+        show_centered(win)
         info = tk.Label(win, text=f"{name} — {img.width}x{img.height} "
                                f"(double-click to add as layer)",
                         bg=pal["bg"], fg=pal["text"])
@@ -1223,12 +1583,25 @@ class LayeristApp(tk.Tk):
 
     # ------------------------------------------------------------------
     def on_close(self):
+        if self._dirty:
+            ans = messagebox.askyesnocancel(
+                "Unsaved changes",
+                "Save changes to the project before closing?",
+                parent=self)
+            if ans is None:
+                return
+            if ans:
+                self.save_project()
+                if self._dirty:
+                    # save failed or was cancelled — don't close
+                    return
         # persist panel widths for next launch
         try:
-            self.settings.data["pane_widths"] = {
-                "folder": self.folder_panel.winfo_width(),
-                "layers": self.layer_panel.winfo_width(),
-            }
+            pw = {}
+            if self.settings.data.get("left_panel", True):
+                pw["folder"] = self.folder_panel.winfo_width()
+            pw["layers"] = self.layer_panel.winfo_width()
+            self.settings.data["pane_widths"] = pw
         except Exception:
             pass
         self.settings.save()
