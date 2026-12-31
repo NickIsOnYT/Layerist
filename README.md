@@ -11,9 +11,8 @@ A visually simple Python GUI for layering images.
 ## Requirements
 
 - Python 3.10+
-- Pillow (`pip install pillow`)
-- imageio + imageio-ffmpeg (only needed for MP4 export):
-  `pip install imageio imageio-ffmpeg`
+- Pillow
+- imageio + imageio-ffmpeg (only needed for MP4 export)
 
 ## Run
 
